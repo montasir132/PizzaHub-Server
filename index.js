@@ -73,7 +73,7 @@ const orderCollection = db.collection("orders");
 const transactionCollection = db.collection("transactions");
 
 // ---------------------------------------------------------------------------
-// Small helpers (used by the APIs below)
+// Small helpers (used by the API's below) 
 // ---------------------------------------------------------------------------
 
 // Only accepts a 24-character hex MongoDB id.
