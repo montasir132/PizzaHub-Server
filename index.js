@@ -731,17 +731,7 @@ app.delete("/adminDeletePizzaCollection/:id", verifyAdmin, async (req, res) => {
 // ---------------------------------------------------------------------------
 // ORDER APIs
 // ---------------------------------------------------------------------------
-
-// Create Order — customerId / customerName come from the verified token, so the
-// client can never place an order as someone else. The old full body (customerId,
-// customerName, menuItemId, quantity, phone, note) still works; the menu form
-// only sends itemId / deliveryDate / deliveryAddress / message.
 app.post("/createOrder", requireAuth, async (req, res) => {
-    // itemId is the alias the menu form sends (menuItemId is canonical).
-    // Legacy customerId / customerName / phone fields are still accepted for
-    // backward compatibility but are IGNORED - identity is never trusted from
-    // the body: customerId comes from the verified JWT (requireAuth) and the
-    // name/phone come from the user document; vendorId comes from the pizza.
     const {
         menuItemId, itemId,
         quantity, deliveryDate, deliveryAddress, note, message
