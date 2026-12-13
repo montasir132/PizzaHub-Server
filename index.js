@@ -4,95 +4,93 @@ import cors from "cors";
 import { MongoClient, ObjectId } from "mongodb";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 
+const { MONGODB_URI, PORT = 8000 } = process.env;
 
-const app = express();
-const port = process.env.PORT || 8000;
-
-const corsOptions = {
-    origin: process.env.CLIENT_URL || "http://localhost:3000",
-    methods: ["GET", "POST", "PUT", "PATCH", "DELETE"],
-    credentials: true,
-};
-
-app.use(cors(corsOptions));
-app.use(express.json());
-
-if (!process.env.MONGODB_URI) {
+if (!MONGODB_URI) {
     console.error("MONGODB_URI is missing. Check your .env file.");
     process.exit(1);
 }
-const client = new MongoClient(process.env.MONGODB_URI);
 
-const verifyToken = async (req, res, next) => {
-    try {
-        const authHeader = req.headers.authorization;
-
-        if (!authHeader?.startsWith("Bearer ")) {
-            return res.status(401).send({
-                msg: "Unauthorized"
-            });
-        }
-
-        const token = authHeader.split(" ")[1];
-
-        const JWKS = createRemoteJWKSet(
-            new URL(process.env.ClintAuthJwksApi)
-        );
-
-        const { payload } = await jwtVerify(token, JWKS);
-
-        req.user = payload;
-
-        next();
-
-    } catch (error) {
-        console.error("JWT Verification Error:", error);
-
-        return res.status(401).send({
-            msg: "Invalid or expired token"
-        });
-    }
-};
-
-async function connectToMongoDB() {
-  try {
-    await client.connect();
-    console.log("You successfully connected to MongoDB!");
-    return client;
-  } catch (err) {
-    console.error("MongoDB connection failed:", err.message);
-    process.exit(1);
-  }
+if (!process.env.CLIENT_URL) {
+    console.warn("CLIENT_URL is not set, falling back to http://localhost:3000. Set it on your host or CORS and login checks will fail in production.");
 }
 
-const mongoClient = await connectToMongoDB();
-const db = mongoClient.db("PizzaHub");
-const user = db.collection("user");
-const addPizzaCollection = db.collection("addPizzaCollection");
-const orderCollection = db.collection("orders");
-const transactionCollection = db.collection("transactions");
+// CLIENT_URL can hold several frontend URLs separated by commas, e.g.
+//   CLIENT_URL=https://pizzahub.vercel.app,https://www.pizzahub.com
+// Each one is reduced to its origin (no path, no trailing slash).
+const allowedOrigins = (process.env.CLIENT_URL || "http://localhost:3000")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((s) => {
+        try {
+            return new URL(s).origin;
+        } catch {
+            console.error(`CLIENT_URL has an invalid entry: "${s}". Use full URLs like https://your-app.vercel.app`);
+            process.exit(1);
+        }
+    });
+
+// The Next.js app (Better Auth) is the first entry; its /api/auth/jwks endpoint signs the tokens.
+const authOrigin = allowedOrigins[0];
+console.log("CORS allowed origins:", allowedOrigins.join(", "));
+
+const app = express();
+
+app.use(cors({
+    origin(origin, callback) {
+        // No Origin header = curl / server-to-server / same-origin: allow.
+        if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
+        console.warn(`CORS blocked origin: ${origin} (allowed: ${allowedOrigins.join(", ")})`);
+        callback(null, false);
+    },
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization"],
+    credentials: true,
+    maxAge: 86400, // browsers cache the preflight for a day
+}));
+
+app.use(express.json({ limit: "1mb" }));
 
 // ---------------------------------------------------------------------------
-// Small helpers (used by the API's below) 
+// Database
 // ---------------------------------------------------------------------------
+const client = new MongoClient(MONGODB_URI);
+try {
+    await client.connect();
+    console.log("Connected to MongoDB");
+} catch (err) {
+    console.error("MongoDB connection failed:", err.message);
+    process.exit(1);
+}
 
-// Only accepts a 24-character hex MongoDB id.
-const isValidId = (id) => typeof id === "string" && /^[0-9a-fA-F]{24}$/.test(id);
+const db = client.db("PizzaHub");
+const users = db.collection("user");
+const pizzas = db.collection("addPizzaCollection");
+const orders = db.collection("orders");
+const transactions = db.collection("transactions");
 
-// Query/body values must be plain non-empty strings (blocks injection like ?x[$ne]=1).
-const asString = (value) => (typeof value === "string" && value.trim() !== "" ? value.trim() : null);
+// Indexes make the filtered/sorted lists below fast. Safe to run on every start.
+try {
+    await Promise.all([
+        pizzas.createIndex({ status: 1, createdAt: -1 }),
+        pizzas.createIndex({ vendorId: 1, status: 1 }),
+        pizzas.createIndex({ status: 1, featured: 1 }),
+        orders.createIndex({ customerId: 1, createdAt: -1 }),
+        orders.createIndex({ vendorId: 1, createdAt: -1 }),
+        transactions.createIndex({ vendorId: 1, createdAt: -1 }),
+    ]);
+} catch (err) {
+    console.warn("Could not create indexes:", err.message);
+}
 
-// User text used inside a regex must be escaped.
-const escapeRegExp = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
-// Better Auth roles are inconsistent ("vendor" vs "vendor "), so match tolerantly.
-const roleFilter = (role) => ({ $regex: new RegExp("^" + escapeRegExp(role) + "\\s*$", "i") });
-
-const getPagination = (query) => {
-    const page = Math.max(parseInt(query.page) || 1, 1);
-    const limit = Math.min(Math.max(parseInt(query.limit) || 10, 1), 100);
-    return { page, limit, skip: (page - 1) * limit };
-};
+// ---------------------------------------------------------------------------
+// Constants + helpers
+// ---------------------------------------------------------------------------
+const PIZZA_STATUSES = ["pending", "approved", "rejected", "inactive"];
+const ORDER_STATUSES = ["pending", "accepted", "rejected", "cancelled"];
+const FREE_PLAN_MAX_ACTIVE_ITEMS = 3;
+const MAX_QUANTITY = 100;
 
 const PIZZA_SORTS = {
     newest: { createdAt: -1 },
@@ -102,111 +100,98 @@ const PIZZA_SORTS = {
     name: { itemName: 1 },
 };
 
+const isValidId = (id) => typeof id === "string" && /^[0-9a-fA-F]{24}$/.test(id);
+const asString = (v) => (typeof v === "string" && v.trim() !== "" ? v.trim() : null); // blocks ?x[$ne]=1
+const escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const contains = (s) => ({ $regex: escapeRegExp(s), $options: "i" });
+const roleFilter = (role) => ({ $regex: new RegExp("^" + escapeRegExp(role) + "\\s*$", "i") }); // tolerate "vendor "
+const oneOf = (list) => list.slice(0, -1).join(", ") + " or " + list.at(-1);
+
+const getPagination = (query) => {
+    const page = Math.max(parseInt(query.page) || 1, 1);
+    const limit = Math.min(Math.max(parseInt(query.limit) || 10, 1), 100);
+    return { page, limit, skip: (page - 1) * limit };
+};
+
+/** Reads an optional ?status= value. Returns {} if absent, {value} if valid, {error} if not. */
+const readStatus = (raw, allowed) => {
+    const s = asString(raw);
+    if (!s) return {};
+    return allowed.includes(s) ? { value: s } : { error: `status must be ${oneOf(allowed)}` };
+};
+
+/** Wraps a handler so every route shares one try/catch + 500 response. */
+const handle = (failMessage, fn) => async (req, res) => {
+    try {
+        await fn(req, res);
+    } catch (err) {
+        console.error(err);
+        res.status(500).send({ message: failMessage });
+    }
+};
+
+const sendPage = (res, message, data, total, { page, limit }) =>
+    res.status(200).send({ message, data, total, page, limit, totalPages: Math.max(Math.ceil(total / limit), 1) });
+
+/** { pending: 3, approved: 5 } for any collection + filter, in a single query. */
+const countByStatus = async (collection, match) => {
+    const rows = await collection.aggregate([{ $match: match }, { $group: { _id: "$status", n: { $sum: 1 } } }]).toArray();
+    return Object.fromEntries(rows.map((r) => [r._id, r.n]));
+};
+const sum = (counts) => Object.values(counts).reduce((a, b) => a + b, 0);
+
+/** Adds vendorName to pizzas with ONE extra query (the menu and admin tables show it). */
+const attachVendorNames = async (items) => {
+    const ids = [...new Set(items.map((p) => p.vendorId))].filter(isValidId);
+    if (!ids.length) return items;
+    const vendors = await users.find({ _id: { $in: ids.map((i) => new ObjectId(i)) } }, { projection: { name: 1 } }).toArray();
+    const names = new Map(vendors.map((v) => [String(v._id), v.name]));
+    return items.map((p) => ({ ...p, vendorName: names.get(p.vendorId) ?? null }));
+};
+
 // Subscription state lives on the user document (written later by Stripe).
-const isPremiumVendor = async (vendorId) => {
-    const vendor = await user.findOne(
-        { _id: new ObjectId(vendorId) },
-        { projection: { subscriptionPlan: 1, subscriptionExpiresAt: 1 } }
-    );
-    if (!vendor || vendor.subscriptionPlan !== "premium") return false;
-    if (!vendor.subscriptionExpiresAt) return true;
-    return new Date(vendor.subscriptionExpiresAt).getTime() > Date.now();
-};
+const isPremium = (vendor) =>
+    !!vendor &&
+    vendor.subscriptionPlan === "premium" &&
+    (!vendor.subscriptionExpiresAt || new Date(vendor.subscriptionExpiresAt).getTime() > Date.now());
 
-// ---------------- Admin Middleware ----------------
+const subscriptionProjection = { subscriptionPlan: 1, subscriptionExpiresAt: 1 };
 
-const  verifyAdmin = async (req, res, next) => {
+// ---------------------------------------------------------------------------
+// Auth middleware (one verifier for everything)
+// ---------------------------------------------------------------------------
+// A single shared JWKS instance: it caches keys. (The old code rebuilt it on every request.)
+const authJwks = createRemoteJWKSet(new URL("/api/auth/jwks", authOrigin));
 
-  const authHeader = req.headers.authorization;
-
-  if (!authHeader) {
-    return res.status(401).send({ msg: "Unauthorized!" });
-  }
-
-  const token = authHeader.split(" ")[1];
-
-  if (!token) {
-    return res.status(401).send({ msg: "Unauthorized!" });
-  }
-
-  const JWKS = createRemoteJWKSet(
-    new URL(`${process.env.CLIENT_URL}/api/auth/jwks`),
-  );
-
-  try {
-    const { payload } = await jwtVerify(token, JWKS);
-
-    if (payload.role !== "admin") {
-      return res.status(403).send({
-        msg: "I respect your boundaries and understand my role as an AI assistant. I am not attempting to act as an administrator or access any restricted system permissions.",
-      });
-    }
-
-    req.user = payload;
-    next();
-
-  } catch (error) {
-    return res.status(500).send({ msg: "Server Error!" });
-  }
-};
-
-// ---------------- General Auth Middleware ----------------
-
-// One shared JWKS instance for verifying Better Auth JWTs issued by the app.
-const authJwks = createRemoteJWKSet(
-    new URL(`${process.env.CLIENT_URL}/api/auth/jwks`)
-);
-
-// Verifies the Bearer token and puts the fresh account identity on req.user.
+/** Verifies the Bearer token, then loads the fresh account so role/blocked status come from the DB. */
 const requireAuth = async (req, res, next) => {
-    const authHeader = req.headers.authorization;
-
-    if (!authHeader?.startsWith("Bearer ")) {
-        return res.status(401).send({ message: "Unauthorized" });
-    }
-
-    const token = authHeader.split(" ")[1];
-
-    if (!token) {
-        return res.status(401).send({ message: "Unauthorized" });
-    }
+    const token = req.headers.authorization?.startsWith("Bearer ") ? req.headers.authorization.split(" ")[1] : null;
+    if (!token) return res.status(401).send({ message: "Unauthorized" });
 
     let payload;
-
     try {
         ({ payload } = await jwtVerify(token, authJwks));
     } catch (err) {
-        console.error("JWT Verification Error:", err);
+        console.error("JWT verification error:", err.message);
         return res.status(401).send({ message: "Invalid or expired token" });
     }
 
     try {
         const id = payload.sub;
+        if (!isValidId(id)) return res.status(401).send({ message: "Unauthorized" });
 
-        if (!isValidId(id)) {
-            return res.status(401).send({ message: "Unauthorized" });
-        }
-
-        const account = await user.findOne({ _id: new ObjectId(id) });
-
-        if (!account) {
-            return res.status(401).send({ message: "Unauthorized" });
-        }
-
-        if (account.isBlocked) {
-            return res.status(403).send({ message: "Your account has been blocked" });
-        }
+        const account = await users.findOne({ _id: new ObjectId(id) });
+        if (!account) return res.status(401).send({ message: "Unauthorized" });
+        if (account.isBlocked) return res.status(403).send({ message: "Your account has been blocked" });
 
         req.user = {
             ...payload,
             id,
-            // Fresh from the database — Better Auth roles may carry stray whitespace.
             role: String(account.role ?? "").trim().toLowerCase(),
             name: account.name,
             email: account.email,
-            phone: account.phone
+            phone: account.phone,
         };
-
         next();
     } catch (err) {
         console.error(err);
@@ -214,1231 +199,576 @@ const requireAuth = async (req, res, next) => {
     }
 };
 
-// Role gate — only the listed roles may use the route.
-const requireRole = (...roles) => (req, res, next) => {
-    if (!req.user || !roles.includes(req.user.role)) {
-        return res.status(403).send({ message: "You don't have permission to perform this action" });
-    }
-    next();
-};
+const requireRole = (...roles) => (req, res, next) =>
+    roles.includes(req.user?.role) ? next() : res.status(403).send({ message: "You don't have permission to perform this action" });
 
-// Ownership — the verified token must match the id in the request (admins bypass).
+// Replaces the old verifyAdmin (which trusted the token's role and ignored blocked accounts).
+const verifyAdmin = [requireAuth, requireRole("admin")];
+
+/** The signed-in user may touch their own record; admins may touch anyone's. */
 const isOwner = (req, id) => req.user.role === "admin" || req.user.id === id;
 
-// ---------------------------------------------------------------------------
-// Existing basic routes (GET /users now sits behind verifyAdmin)
-// ---------------------------------------------------------------------------
-
-app.get('/', (req, res) => {
-    res.send('Welcome to PizzaHub!')
-})
-
-app.get('/users', verifyAdmin, async (req, res) => {
-    try {
-        const users = await user.find().toArray();
-        res.status(200).json(users);
-        } catch (error) {
-            console.error("Error fetching users:", error);
-            res.status(500).json({ error: "Internal Server Error" });
-    }
-});
+/** Whose data to load. Admins may ask for another user's via the given id; everyone else gets their own. */
+const scopeId = (req, asked) => (req.user.role === "admin" && isValidId(asked) ? asked : req.user.id);
 
 // ---------------------------------------------------------------------------
-// Health check
+// Basic routes
 // ---------------------------------------------------------------------------
-
-app.get('/api/health', (req, res) => {
-    res.status(200).send({ message: "Server is healthy" });
-});
+app.get("/", (req, res) => res.send("Welcome to PizzaHub!"));
+app.get("/api/health", (req, res) => res.status(200).send({ message: "Server is healthy" }));
 
 // ---------------------------------------------------------------------------
 // MENU APIs
 // ---------------------------------------------------------------------------
 
-// Add Pizza — new pizzas always start as "pending" until an admin reviews them.
-app.post("/addPizzaCollection", requireAuth, requireRole("vendor"), async (req, res) => {
-    const {
-        vendorId, itemName, category, description,
-        price, location, images, featured
-    } = req.body;
+// Add Pizza: always starts as "pending" until an admin reviews it.
+app.post("/addPizzaCollection", requireAuth, requireRole("vendor"), handle("Could not add pizza", async (req, res) => {
+    const { itemName, category, description, price, location, images } = req.body;
+    const vendorId = req.user.id; // taken from the verified token, never from the body
 
-    try {
-        if (!vendorId || !itemName || !category || !description || price === undefined || !location || !images) {
-            return res.status(400).send({
-                message: "vendorId, itemName, category, description, price, location and images are required"
+    const fields = {
+        itemName: asString(itemName),
+        category: asString(category),
+        description: asString(description),
+        location: asString(location),
+    };
+    const missing = Object.entries(fields).filter(([, v]) => !v).map(([k]) => k);
+    if (missing.length || price === undefined || !images) {
+        return res.status(400).send({ message: "itemName, category, description, price, location and images are required" });
+    }
+    if (typeof price !== "number" || price <= 0) {
+        return res.status(400).send({ message: "price must be a positive number" });
+    }
+    if (!Array.isArray(images) || images.length === 0 || !images.every((i) => typeof i === "string")) {
+        return res.status(400).send({ message: "images must be a non-empty array of image URLs" });
+    }
+
+    // Free vendors: at most 3 active (approved) items. Premium: unlimited.
+    const vendor = await users.findOne({ _id: new ObjectId(vendorId) }, { projection: subscriptionProjection });
+    if (!isPremium(vendor)) {
+        const activeCount = await pizzas.countDocuments({ vendorId, status: "approved" });
+        if (activeCount >= FREE_PLAN_MAX_ACTIVE_ITEMS) {
+            return res.status(403).send({
+                message: `Free vendors can have at most ${FREE_PLAN_MAX_ACTIVE_ITEMS} active menu items. Upgrade to Premium for unlimited items.`,
             });
         }
+    }
 
-        if (!isValidId(vendorId)) {
-            return res.status(400).send({ message: "vendorId must be a valid id" });
-        }
+    const now = new Date();
+    const pizza = {
+        vendorId, ...fields, price, images,
+        featured: false, // only an admin can feature a pizza (see updatePizzaStatusCollection)
+        status: "pending",
+        createdAt: now,
+        updatedAt: now,
+    };
+    const result = await pizzas.insertOne(pizza);
+    res.status(201).send({ message: "Pizza added successfully", data: { ...pizza, _id: result.insertedId } });
+}));
 
-        // vendorId must be the signed-in vendor — no creating pizzas for others.
-        if (req.user.id !== vendorId) {
-            return res.status(403).send({ message: "You can only add pizzas to your own menu" });
-        }
+// Public list: approved only, with search / category / location / sort / pagination.
+app.get("/getPizzaCollection", handle("Could not fetch pizzas", async (req, res) => {
+    const filter = { status: "approved" };
+    const search = asString(req.query.search);
+    const category = asString(req.query.category);
+    const location = asString(req.query.location);
+    if (search) filter.itemName = contains(search);
+    if (category) filter.category = contains(category);
+    if (location) filter.location = contains(location);
 
-        if (typeof price !== "number" || price <= 0) {
+    const sort = PIZZA_SORTS[asString(req.query.sort)] || PIZZA_SORTS.newest;
+    const pg = getPagination(req.query);
+
+    const [items, total] = await Promise.all([
+        pizzas.find(filter).sort(sort).skip(pg.skip).limit(pg.limit).toArray(),
+        pizzas.countDocuments(filter),
+    ]);
+    sendPage(res, "Pizzas fetched successfully", await attachVendorNames(items), total, pg);
+}));
+
+app.get("/featuredPizzaCollection", handle("Could not fetch featured pizzas", async (req, res) => {
+    const limit = Math.min(Math.max(parseInt(req.query.limit) || 8, 1), 50);
+    const items = await pizzas.find({ status: "approved", featured: true }).sort({ createdAt: -1 }).limit(limit).toArray();
+    res.status(200).send({ message: "Featured pizzas fetched successfully", data: await attachVendorNames(items) });
+}));
+
+// Public details: approved pizzas only.
+app.get("/getPizzaDetailsCollection/:id", handle("Could not fetch pizza", async (req, res) => {
+    if (!isValidId(req.params.id)) return res.status(400).send({ message: "Invalid pizza id" });
+    const pizza = await pizzas.findOne({ _id: new ObjectId(req.params.id), status: "approved" });
+    if (!pizza) return res.status(404).send({ message: "Pizza not found" });
+    const [withVendor] = await attachVendorNames([pizza]);
+    res.status(200).send({ message: "Pizza fetched successfully", data: withVendor });
+}));
+
+// Update Pizza: only the whitelisted fields below can change. Status, featured and ownership are admin/system-managed.
+app.patch("/updatePizzaCollection/:id", requireAuth, handle("Could not update pizza", async (req, res) => {
+    const { id } = req.params;
+    if (!isValidId(id)) return res.status(400).send({ message: "Invalid pizza id" });
+
+    const pizza = await pizzas.findOne({ _id: new ObjectId(id) });
+    if (!pizza) return res.status(404).send({ message: "Pizza not found" });
+    if (!isOwner(req, pizza.vendorId)) return res.status(403).send({ message: "You can only edit your own pizzas" });
+
+    const update = {};
+    for (const field of ["itemName", "category", "description", "location"]) {
+        if (req.body[field] === undefined) continue;
+        const v = asString(req.body[field]);
+        if (!v) return res.status(400).send({ message: `${field} must be a non-empty string` });
+        update[field] = v;
+    }
+    if (req.body.price !== undefined) {
+        if (typeof req.body.price !== "number" || req.body.price <= 0) {
             return res.status(400).send({ message: "price must be a positive number" });
         }
-
-        if (!Array.isArray(images) || images.length === 0 || !images.every((img) => typeof img === "string")) {
+        update.price = req.body.price;
+    }
+    if (req.body.images !== undefined) {
+        const { images } = req.body;
+        if (!Array.isArray(images) || images.length === 0 || !images.every((i) => typeof i === "string")) {
             return res.status(400).send({ message: "images must be a non-empty array of image URLs" });
         }
-
-        // Free vendors can have at most 3 active menu items (Premium = unlimited).
-        const premium = await isPremiumVendor(vendorId);
-        if (!premium) {
-            const activeCount = await addPizzaCollection.countDocuments({
-                vendorId,
-                status: "approved"
-            });
-            if (activeCount >= 3) {
-                return res.status(403).send({
-                    message: "Free vendors can have at most 3 active menu items. Upgrade to Premium for unlimited items."
-                });
-            }
-        }
-
-        const pizza = {
-            vendorId,
-            itemName: String(itemName).trim(),
-            category: String(category).trim(),
-            description: String(description).trim(),
-            price,
-            location: String(location).trim(),
-            images,
-            featured: featured === true,
-            status: "pending",
-            createdAt: new Date(),
-            updatedAt: new Date()
-        };
-
-        const result = await addPizzaCollection.insertOne(pizza);
-
-        res.status(201).send({
-            message: "Pizza added successfully",
-            data: { ...pizza, _id: result.insertedId }
-        });
-
-    } catch (err) {
-        console.error(err);
-        res.status(500).send({
-            message: "Could not add pizza"
-        });
+        update.images = images;
     }
-});
+    if (Object.keys(update).length === 0) return res.status(400).send({ message: "Nothing to update" });
 
-// Get All Pizzas (public) — approved only, with search / category / location / sort / pagination.
-app.get("/getPizzaCollection", async (req, res) => {
-    try {
-        const filter = { status: "approved" };
+    update.updatedAt = new Date();
+    await pizzas.updateOne({ _id: new ObjectId(id) }, { $set: update });
+    res.status(200).send({ message: "Pizza updated successfully" });
+}));
 
-        const search = asString(req.query.search);
-        if (search) {
-            filter.itemName = { $regex: escapeRegExp(search), $options: "i" };
-        }
-
-        const category = asString(req.query.category);
-        if (category) {
-            filter.category = { $regex: escapeRegExp(category), $options: "i" };
-        }
-
-        const location = asString(req.query.location);
-        if (location) {
-            filter.location = { $regex: escapeRegExp(location), $options: "i" };
-        }
-
-        const sort = PIZZA_SORTS[asString(req.query.sort)] || PIZZA_SORTS.newest;
-        const { page, limit, skip } = getPagination(req.query);
-
-        const [pizzas, total] = await Promise.all([
-            addPizzaCollection.find(filter).sort(sort).skip(skip).limit(limit).toArray(),
-            addPizzaCollection.countDocuments(filter)
-        ]);
-
-        res.status(200).send({
-            message: "Pizzas fetched successfully",
-            data: pizzas,
-            total,
-            page,
-            limit,
-            totalPages: Math.max(Math.ceil(total / limit), 1)
-        });
-
-    } catch (err) {
-        console.error(err);
-        res.status(500).send({
-            message: "Could not fetch pizzas"
-        });
-    }
-});
-
-// Get Featured Pizzas — approved + featured only.
-app.get("/featuredPizzaCollection", async (req, res) => {
-    try {
-        const limit = Math.min(Math.max(parseInt(req.query.limit) || 8, 1), 50);
-
-        const pizzas = await addPizzaCollection
-            .find({ status: "approved", featured: true })
-            .sort({ createdAt: -1 })
-            .limit(limit)
-            .toArray();
-
-        res.status(200).send({
-            message: "Featured pizzas fetched successfully",
-            data: pizzas
-        });
-
-    } catch (err) {
-        console.error(err);
-        res.status(500).send({
-            message: "Could not fetch featured pizzas"
-        });
-    }
-});
-
-// Get Pizza Details — public (approved pizzas only).
-app.get("/getPizzaDetailsCollection/:id", async (req, res) => {
+// Delete Pizza (owner vendor, or admin).
+app.delete("/deletePizzaCollection/:id", requireAuth, handle("Could not delete pizza", async (req, res) => {
     const { id } = req.params;
+    if (!isValidId(id)) return res.status(400).send({ message: "Invalid pizza id" });
 
-    try {
-        if (!isValidId(id)) {
-            return res.status(400).send({ message: "Invalid pizza id" });
-        }
+    const pizza = await pizzas.findOne({ _id: new ObjectId(id) }, { projection: { vendorId: 1 } });
+    if (!pizza) return res.status(404).send({ message: "Pizza not found" });
+    if (!isOwner(req, pizza.vendorId)) return res.status(403).send({ message: "You can only delete your own pizzas" });
 
-        const pizza = await addPizzaCollection.findOne({
-            _id: new ObjectId(id),
-            status: "approved"
-        });
+    await pizzas.deleteOne({ _id: new ObjectId(id) });
+    res.status(200).send({ message: "Pizza deleted successfully" });
+}));
 
-        if (!pizza) {
-            return res.status(404).send({ message: "Pizza not found" });
-        }
+// My Pizzas: the signed-in vendor's pizzas (any status). ?vendorId= is no longer needed.
+app.get("/getMyPizzaCollection", requireAuth, requireRole("vendor"), handle("Could not fetch pizzas", async (req, res) => {
+    const filter = { vendorId: req.user.id };
+    const status = readStatus(req.query.status, PIZZA_STATUSES);
+    if (status.error) return res.status(400).send({ message: status.error });
+    if (status.value) filter.status = status.value;
+    const search = asString(req.query.search);
+    if (search) filter.itemName = contains(search);
 
-        res.status(200).send({
-            message: "Pizza fetched successfully",
-            data: pizza
-        });
+    const pg = getPagination(req.query);
+    const [items, total] = await Promise.all([
+        pizzas.find(filter).sort({ createdAt: -1 }).skip(pg.skip).limit(pg.limit).toArray(),
+        pizzas.countDocuments(filter),
+    ]);
+    sendPage(res, "Your pizzas fetched successfully", items, total, pg);
+}));
 
-    } catch (err) {
-        console.error(err);
-        res.status(500).send({
-            message: "Could not fetch pizza"
-        });
-    }
-});
+// Admin: every pizza, with status filter + search + pagination.
+app.get("/getAdminPizzaCollection", verifyAdmin, handle("Could not fetch pizzas", async (req, res) => {
+    const filter = {};
+    const status = readStatus(req.query.status, PIZZA_STATUSES);
+    if (status.error) return res.status(400).send({ message: status.error });
+    if (status.value) filter.status = status.value;
+    const search = asString(req.query.search);
+    if (search) filter.itemName = contains(search);
 
-// Update Pizza — status and vendorId are managed by the admin review APIs, not here.
-app.patch("/updatePizzaCollection/:id", requireAuth, async (req, res) => {
-    const { id } = req.params;
-    const updateData = req.body;
+    const pg = getPagination(req.query);
+    const [items, total] = await Promise.all([
+        pizzas.find(filter).sort({ createdAt: -1 }).skip(pg.skip).limit(pg.limit).toArray(),
+        pizzas.countDocuments(filter),
+    ]);
+    sendPage(res, "Admin pizzas fetched successfully", await attachVendorNames(items), total, pg);
+}));
 
-    try {
-        if (!isValidId(id)) {
-            return res.status(400).send({ message: "Invalid pizza id" });
-        }
-
-        const pizza = await addPizzaCollection.findOne({ _id: new ObjectId(id) });
-
-        if (!pizza) {
-            return res.status(404).send({ message: "Pizza not found" });
-        }
-
-        if (!isOwner(req, pizza.vendorId)) {
-            return res.status(403).send({ message: "You can only edit your own pizzas" });
-        }
-
-        if (updateData.price !== undefined && (typeof updateData.price !== "number" || updateData.price <= 0)) {
-            return res.status(400).send({ message: "price must be a positive number" });
-        }
-
-        if (updateData.images !== undefined &&
-            (!Array.isArray(updateData.images) || updateData.images.length === 0)) {
-            return res.status(400).send({ message: "images must be a non-empty array" });
-        }
-
-        // Never let this endpoint change status / ownership / timestamps.
-        delete updateData.status;
-        delete updateData.vendorId;
-        delete updateData.createdAt;
-        updateData.updatedAt = new Date();
-
-        const result = await addPizzaCollection.updateOne(
-            { _id: new ObjectId(id) },
-            { $set: updateData }
-        );
-
-        if (result.matchedCount === 0) {
-            return res.status(404).send({
-                message: "Pizza not found"
-            });
-        }
-
-        res.status(200).send({
-            message: "Pizza updated successfully"
-        });
-
-    } catch (err) {
-        console.error(err);
-        res.status(500).send({
-            message: "Could not update pizza"
-        });
-    }
-});
-
-// Delete Pizza (vendor).
-app.delete("/deletePizzaCollection/:id", requireAuth, async (req, res) => {
-    const { id } = req.params;
-
-    try {
-        if (!isValidId(id)) {
-            return res.status(400).send({ message: "Invalid pizza id" });
-        }
-
-        const pizza = await addPizzaCollection.findOne({ _id: new ObjectId(id) });
-
-        if (!pizza) {
-            return res.status(404).send({ message: "Pizza not found" });
-        }
-
-        if (!isOwner(req, pizza.vendorId)) {
-            return res.status(403).send({ message: "You can only delete your own pizzas" });
-        }
-
-        const result = await addPizzaCollection.deleteOne({ _id: new ObjectId(id) });
-
-        if (result.deletedCount === 0) {
-            return res.status(404).send({ message: "Pizza not found" });
-        }
-
-        res.status(200).send({
-            message: "Pizza deleted successfully"
-        });
-
-    } catch (err) {
-        console.error(err);
-        res.status(500).send({
-            message: "Could not delete pizza"
-        });
-    }
-});
-
-// Get My Pizzas — one vendor's pizzas (any status), with search + pagination.
-app.get("/getMyPizzaCollection", requireAuth, requireRole("vendor"), async (req, res) => {
-    const vendorId = asString(req.query.vendorId);
-
-    try {
-        if (!isValidId(vendorId)) {
-            return res.status(400).send({ message: "vendorId query parameter is required" });
-        }
-
-        if (req.user.id !== vendorId) {
-            return res.status(403).send({ message: "You can only view your own menu" });
-        }
-
-        const filter = { vendorId };
-
-        const status = asString(req.query.status);
-        if (status) {
-            if (!["pending", "approved", "rejected", "inactive"].includes(status)) {
-                return res.status(400).send({ message: "status must be pending, approved, rejected or inactive" });
-            }
-            filter.status = status;
-        }
-
-        const search = asString(req.query.search);
-        if (search) {
-            filter.itemName = { $regex: escapeRegExp(search), $options: "i" };
-        }
-
-        const { page, limit, skip } = getPagination(req.query);
-
-        const [pizzas, total] = await Promise.all([
-            addPizzaCollection.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).toArray(),
-            addPizzaCollection.countDocuments(filter)
-        ]);
-
-        res.status(200).send({
-            message: "Your pizzas fetched successfully",
-            data: pizzas,
-            total,
-            page,
-            limit,
-            totalPages: Math.max(Math.ceil(total / limit), 1)
-        });
-
-    } catch (err) {
-        console.error(err);
-        res.status(500).send({
-            message: "Could not fetch pizzas"
-        });
-    }
-});
-
-// Get Admin Pizzas — every pizza, optional status filter + search + pagination.
-app.get("/getAdminPizzaCollection", verifyAdmin, async (req, res) => {
-    try {
-        const filter = {};
-
-        const status = asString(req.query.status);
-        if (status) {
-            if (!["pending", "approved", "rejected", "inactive"].includes(status)) {
-                return res.status(400).send({ message: "status must be pending, approved, rejected or inactive" });
-            }
-            filter.status = status;
-        }
-
-        const search = asString(req.query.search);
-        if (search) {
-            filter.itemName = { $regex: escapeRegExp(search), $options: "i" };
-        }
-
-        const { page, limit, skip } = getPagination(req.query);
-
-        const [pizzas, total] = await Promise.all([
-            addPizzaCollection.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).toArray(),
-            addPizzaCollection.countDocuments(filter)
-        ]);
-
-        res.status(200).send({
-            message: "Admin pizzas fetched successfully",
-            data: pizzas,
-            total,
-            page,
-            limit,
-            totalPages: Math.max(Math.ceil(total / limit), 1)
-        });
-
-    } catch (err) {
-        console.error(err);
-        res.status(500).send({
-            message: "Could not fetch pizzas"
-        });
-    }
-});
-
-// Review Pizza — admin approves or rejects a pending pizza.
-app.patch("/reviewPizzaCollection/:id", verifyAdmin, async (req, res) => {
+// Admin review: approve or reject.
+app.patch("/reviewPizzaCollection/:id", verifyAdmin, handle("Could not review pizza", async (req, res) => {
     const { id } = req.params;
     const { status, note } = req.body;
-
-    try {
-        if (!isValidId(id)) {
-            return res.status(400).send({ message: "Invalid pizza id" });
-        }
-
-        if (status !== "approved" && status !== "rejected") {
-            return res.status(400).send({ message: "status must be approved or rejected" });
-        }
-
-        const result = await addPizzaCollection.updateOne(
-            { _id: new ObjectId(id) },
-            {
-                $set: {
-                    status,
-                    reviewNote: asString(note) || null,
-                    reviewedAt: new Date(),
-                    updatedAt: new Date()
-                }
-            }
-        );
-
-        if (result.matchedCount === 0) {
-            return res.status(404).send({ message: "Pizza not found" });
-        }
-
-        res.status(200).send({
-            message: `Pizza ${status} successfully`
-        });
-
-    } catch (err) {
-        console.error(err);
-        res.status(500).send({
-            message: "Could not review pizza"
-        });
+    if (!isValidId(id)) return res.status(400).send({ message: "Invalid pizza id" });
+    if (status !== "approved" && status !== "rejected") {
+        return res.status(400).send({ message: "status must be approved or rejected" });
     }
-});
 
-// Update Pizza Status — admin availability toggle (approved = visible, inactive = hidden).
-// Also lets the admin mark a pizza as featured / unfeatured.
-app.patch("/updatePizzaStatusCollection/:id", verifyAdmin, async (req, res) => {
+    const result = await pizzas.updateOne(
+        { _id: new ObjectId(id) },
+        { $set: { status, reviewNote: asString(note), reviewedAt: new Date(), updatedAt: new Date() } }
+    );
+    if (result.matchedCount === 0) return res.status(404).send({ message: "Pizza not found" });
+    res.status(200).send({ message: `Pizza ${status} successfully` });
+}));
+
+// Admin availability toggle (approved = visible, inactive = hidden) + featured flag.
+app.patch("/updatePizzaStatusCollection/:id", verifyAdmin, handle("Could not update pizza status", async (req, res) => {
     const { id } = req.params;
     const { status, featured } = req.body;
-
-    try {
-        if (!isValidId(id)) {
-            return res.status(400).send({ message: "Invalid pizza id" });
-        }
-
-        if (status !== "approved" && status !== "inactive") {
-            return res.status(400).send({ message: "status must be approved or inactive" });
-        }
-
-        const update = { status, updatedAt: new Date() };
-        if (typeof featured === "boolean") {
-            update.featured = featured;
-        }
-
-        const result = await addPizzaCollection.updateOne(
-            { _id: new ObjectId(id) },
-            { $set: update }
-        );
-
-        if (result.matchedCount === 0) {
-            return res.status(404).send({ message: "Pizza not found" });
-        }
-
-        res.status(200).send({
-            message: "Pizza status updated successfully"
-        });
-
-    } catch (err) {
-        console.error(err);
-        res.status(500).send({
-            message: "Could not update pizza status"
-        });
+    if (!isValidId(id)) return res.status(400).send({ message: "Invalid pizza id" });
+    if (status !== "approved" && status !== "inactive") {
+        return res.status(400).send({ message: "status must be approved or inactive" });
     }
-});
 
-// Admin Delete Pizza.
-app.delete("/adminDeletePizzaCollection/:id", verifyAdmin, async (req, res) => {
-    const { id } = req.params;
+    const update = { status, updatedAt: new Date() };
+    if (typeof featured === "boolean") update.featured = featured;
 
-    try {
-        if (!isValidId(id)) {
-            return res.status(400).send({ message: "Invalid pizza id" });
-        }
+    const result = await pizzas.updateOne({ _id: new ObjectId(id) }, { $set: update });
+    if (result.matchedCount === 0) return res.status(404).send({ message: "Pizza not found" });
+    res.status(200).send({ message: "Pizza status updated successfully" });
+}));
 
-        const result = await addPizzaCollection.deleteOne({ _id: new ObjectId(id) });
-
-        if (result.deletedCount === 0) {
-            return res.status(404).send({ message: "Pizza not found" });
-        }
-
-        res.status(200).send({
-            message: "Pizza deleted successfully"
-        });
-
-    } catch (err) {
-        console.error(err);
-        res.status(500).send({
-            message: "Could not delete pizza"
-        });
-    }
-});
+app.delete("/adminDeletePizzaCollection/:id", verifyAdmin, handle("Could not delete pizza", async (req, res) => {
+    if (!isValidId(req.params.id)) return res.status(400).send({ message: "Invalid pizza id" });
+    const result = await pizzas.deleteOne({ _id: new ObjectId(req.params.id) });
+    if (result.deletedCount === 0) return res.status(404).send({ message: "Pizza not found" });
+    res.status(200).send({ message: "Pizza deleted successfully" });
+}));
 
 // ---------------------------------------------------------------------------
 // ORDER APIs
 // ---------------------------------------------------------------------------
-app.post("/createOrder", requireAuth, async (req, res) => {
-    const {
-        menuItemId, itemId,
-        quantity, deliveryDate, deliveryAddress, note, message
-    } = req.body;
 
-    try {
-        const targetId = asString(menuItemId) || asString(itemId);
-        const orderCustomerId = req.user.id;
-        const orderCustomerName = asString(req.user.name) || "Customer";
-        const orderPhone = asString(req.user.phone); // profile phone - optional, may be null
-        const qty = quantity == null || quantity === "" ? 1 : Number(quantity);
-        const orderNote = asString(note) || asString(message); // message -> note
-        const address = asString(deliveryAddress);
-        const dateInput = asString(deliveryDate);
+// Create Order: customers only. customerId / vendorId come from the token and the pizza, never the body.
+app.post("/createOrder", requireAuth, requireRole("customer"), handle("Could not create order", async (req, res) => {
+    const { menuItemId, itemId, quantity, deliveryDate, deliveryAddress, note, message } = req.body;
 
-        if (!targetId || !dateInput || !address) {
-            return res.status(400).send({
-                message: "menuItemId (or itemId), deliveryDate and deliveryAddress are required"
-            });
-        }
+    const targetId = asString(menuItemId) || asString(itemId);
+    const address = asString(deliveryAddress);
+    const dateInput = asString(deliveryDate);
+    const qty = quantity == null || quantity === "" ? 1 : Number(quantity);
 
-        if (!isValidId(targetId)) {
-            return res.status(400).send({ message: "menuItemId must be a valid id" });
-        }
-
-        if (!Number.isInteger(qty) || qty < 1) {
-            return res.status(400).send({ message: "quantity must be a positive integer" });
-        }
-
-        if (address.length < 8 || address.length > 500) {
-            return res.status(400).send({ message: "deliveryAddress must be between 8 and 500 characters" });
-        }
-
-        const date = new Date(dateInput);
-        if (Number.isNaN(date.getTime())) {
-            return res.status(400).send({ message: "deliveryDate must be a valid date" });
-        }
-
-        // yyyy-mm-dd payloads (what the order form sends) must not be in the
-        // past. Plain string comparison keeps the check timezone-safe; other
-        // date formats keep working and skip only this guard.
-        if (/^\d{4}-\d{2}-\d{2}/.test(dateInput) && dateInput.slice(0, 10) < new Date().toLocaleDateString("en-CA")) {
-            return res.status(400).send({ message: "deliveryDate can't be in the past" });
-        }
-
-        const pizza = await addPizzaCollection.findOne({ _id: new ObjectId(targetId) });
-
-        if (!pizza) {
-            return res.status(404).send({ message: "Pizza not found" });
-        }
-
-        // Only approved AND active pizzas can be ordered: "active" means the
-        // vendor account still exists and has not been blocked.
-        if (pizza.status !== "approved") {
-            return res.status(409).send({ message: "This pizza is not available for ordering" });
-        }
-
-        const vendor = isValidId(pizza.vendorId)
-            ? await user.findOne({ _id: new ObjectId(pizza.vendorId) }, { projection: { isBlocked: 1 } })
-            : null;
-
-        if (!vendor || vendor.isBlocked) {
-            return res.status(409).send({ message: "This pizza is not available for ordering" });
-        }
-
-        // Customers cannot order their own menu items.
-        if (pizza.vendorId === orderCustomerId) {
-            return res.status(403).send({ message: "You cannot order your own pizza" });
-        }
-
-        // No duplicate active order for the same pizza + delivery date.
-        const duplicate = await orderCollection.findOne({
-            customerId: orderCustomerId,
-            menuItemId: targetId,
-            deliveryDate: date,
-            status: { $in: ["pending", "accepted"] }
-        });
-
-        if (duplicate) {
-            return res.status(409).send({
-                message: "You already have an active order for this pizza on that delivery date"
-            });
-        }
-
-        const order = {
-            customerId: orderCustomerId,
-            customerName: orderCustomerName,
-            menuItemId: targetId,
-            vendorId: pizza.vendorId,
-            itemName: pizza.itemName,
-            price: pizza.price,
-            quantity: qty,
-            deliveryDate: date,
-            deliveryAddress: address,
-            phone: orderPhone,
-            note: orderNote,
-            status: "pending",
-            createdAt: new Date(),
-            updatedAt: new Date()
-        };
-
-        const result = await orderCollection.insertOne(order);
-
-        res.status(201).send({
-            message: "Order placed successfully",
-            data: { ...order, _id: result.insertedId }
-        });
-
-    } catch (err) {
-        console.error(err);
-        res.status(500).send({
-            message: "Could not create order"
-        });
+    if (!targetId || !dateInput || !address) {
+        return res.status(400).send({ message: "menuItemId (or itemId), deliveryDate and deliveryAddress are required" });
     }
-});
-
-// Get My Orders (customer).
-app.get("/getMyOrders", requireAuth, async (req, res) => {
-    const customerId = asString(req.query.customerId);
-
-    try {
-        if (!isValidId(customerId)) {
-            return res.status(400).send({ message: "customerId query parameter is required" });
-        }
-
-        if (!isOwner(req, customerId)) {
-            return res.status(403).send({ message: "You can only view your own orders" });
-        }
-
-        const filter = { customerId };
-
-        const status = asString(req.query.status);
-        if (status) {
-            if (!["pending", "accepted", "rejected", "cancelled"].includes(status)) {
-                return res.status(400).send({ message: "status must be pending, accepted, rejected or cancelled" });
-            }
-            filter.status = status;
-        }
-
-        const orders = await orderCollection.find(filter).sort({ createdAt: -1 }).toArray();
-
-        res.status(200).send({
-            message: "Orders fetched successfully",
-            data: orders
-        });
-
-    } catch (err) {
-        console.error(err);
-        res.status(500).send({
-            message: "Could not fetch orders"
-        });
+    if (!isValidId(targetId)) return res.status(400).send({ message: "menuItemId must be a valid id" });
+    if (!Number.isInteger(qty) || qty < 1 || qty > MAX_QUANTITY) {
+        return res.status(400).send({ message: `quantity must be a whole number from 1 to ${MAX_QUANTITY}` });
     }
-});
+    if (address.length < 8 || address.length > 500) {
+        return res.status(400).send({ message: "deliveryAddress must be between 8 and 500 characters" });
+    }
 
-// Get Order Details.
-app.get("/getOrderDetails/:id", requireAuth, async (req, res) => {
+    const date = new Date(dateInput);
+    if (Number.isNaN(date.getTime())) return res.status(400).send({ message: "deliveryDate must be a valid date" });
+    // yyyy-mm-dd payloads must not be in the past (string compare keeps it timezone-safe).
+    if (/^\d{4}-\d{2}-\d{2}/.test(dateInput) && dateInput.slice(0, 10) < new Date().toLocaleDateString("en-CA")) {
+        return res.status(400).send({ message: "deliveryDate can't be in the past" });
+    }
+
+    const pizza = await pizzas.findOne({ _id: new ObjectId(targetId) });
+    if (!pizza) return res.status(404).send({ message: "Pizza not found" });
+
+    // Orderable = approved AND the vendor account still exists and isn't blocked.
+    const vendor = isValidId(pizza.vendorId)
+        ? await users.findOne({ _id: new ObjectId(pizza.vendorId) }, { projection: { isBlocked: 1 } })
+        : null;
+    if (pizza.status !== "approved" || !vendor || vendor.isBlocked) {
+        return res.status(409).send({ message: "This pizza is not available for ordering" });
+    }
+
+    const customerId = req.user.id;
+    if (pizza.vendorId === customerId) return res.status(403).send({ message: "You cannot order your own pizza" });
+
+    const duplicate = await orders.findOne(
+        { customerId, menuItemId: targetId, deliveryDate: date, status: { $in: ["pending", "accepted"] } },
+        { projection: { _id: 1 } }
+    );
+    if (duplicate) {
+        return res.status(409).send({ message: "You already have an active order for this pizza on that delivery date" });
+    }
+
+    const now = new Date();
+    const order = {
+        customerId,
+        customerName: asString(req.user.name) || "Customer",
+        menuItemId: targetId,
+        vendorId: pizza.vendorId,
+        itemName: pizza.itemName,
+        price: pizza.price,
+        quantity: qty,
+        deliveryDate: date,
+        deliveryAddress: address,
+        phone: asString(req.user.phone),
+        note: asString(note) || asString(message),
+        status: "pending",
+        createdAt: now,
+        updatedAt: now,
+    };
+    const result = await orders.insertOne(order);
+    res.status(201).send({ message: "Order placed successfully", data: { ...order, _id: result.insertedId } });
+}));
+
+// My Orders: the signed-in customer's orders. ?customerId= is only honoured for admins.
+app.get("/getMyOrders", requireAuth, handle("Could not fetch orders", async (req, res) => {
+    const filter = { customerId: scopeId(req, asString(req.query.customerId)) };
+    const status = readStatus(req.query.status, ORDER_STATUSES);
+    if (status.error) return res.status(400).send({ message: status.error });
+    if (status.value) filter.status = status.value;
+
+    const items = await orders.find(filter).sort({ createdAt: -1 }).toArray();
+    res.status(200).send({ message: "Orders fetched successfully", data: items });
+}));
+
+app.get("/getOrderDetails/:id", requireAuth, handle("Could not fetch order", async (req, res) => {
+    if (!isValidId(req.params.id)) return res.status(400).send({ message: "Invalid order id" });
+    const order = await orders.findOne({ _id: new ObjectId(req.params.id) });
+    if (!order) return res.status(404).send({ message: "Order not found" });
+
+    // The customer who ordered, the vendor fulfilling it, or an admin.
+    if (!isOwner(req, order.customerId) && !isOwner(req, order.vendorId)) {
+        return res.status(403).send({ message: "You don't have access to this order" });
+    }
+    res.status(200).send({ message: "Order fetched successfully", data: order });
+}));
+
+// Cancel: customer only, pending only. The status check sits inside the update, so two clicks can't both win.
+app.patch("/cancelOrder/:id", requireAuth, handle("Could not cancel order", async (req, res) => {
     const { id } = req.params;
+    if (!isValidId(id)) return res.status(400).send({ message: "Invalid order id" });
 
-    try {
-        if (!isValidId(id)) {
-            return res.status(400).send({ message: "Invalid order id" });
-        }
+    const order = await orders.findOne({ _id: new ObjectId(id) }, { projection: { customerId: 1 } });
+    if (!order) return res.status(404).send({ message: "Order not found" });
+    if (!isOwner(req, order.customerId)) return res.status(403).send({ message: "You can only cancel your own orders" });
 
-        const order = await orderCollection.findOne({ _id: new ObjectId(id) });
+    const result = await orders.updateOne(
+        { _id: new ObjectId(id), status: "pending" },
+        { $set: { status: "cancelled", cancelledAt: new Date(), updatedAt: new Date() } }
+    );
+    if (result.matchedCount === 0) return res.status(409).send({ message: "Only pending orders can be cancelled" });
+    res.status(200).send({ message: "Order cancelled successfully" });
+}));
 
-        if (!order) {
-            return res.status(404).send({ message: "Order not found" });
-        }
+// Vendor orders: only orders for the signed-in vendor's own menu.
+app.get("/getVendorOrders", requireAuth, requireRole("vendor"), handle("Could not fetch orders", async (req, res) => {
+    const filter = { vendorId: req.user.id };
+    const status = readStatus(req.query.status, ORDER_STATUSES);
+    if (status.error) return res.status(400).send({ message: status.error });
+    if (status.value) filter.status = status.value;
 
-        // The customer who ordered, the vendor fulfilling it, or an admin.
-        if (!isOwner(req, order.customerId) && !isOwner(req, order.vendorId)) {
-            return res.status(403).send({ message: "You don't have access to this order" });
-        }
+    const items = await orders.find(filter).sort({ createdAt: -1 }).toArray();
+    res.status(200).send({ message: "Vendor orders fetched successfully", data: items });
+}));
 
-        res.status(200).send({
-            message: "Order fetched successfully",
-            data: order
-        });
-
-    } catch (err) {
-        console.error(err);
-        res.status(500).send({
-            message: "Could not fetch order"
-        });
-    }
-});
-
-// Cancel Order — only pending orders can be cancelled.
-app.patch("/cancelOrder/:id", requireAuth, async (req, res) => {
-    const { id } = req.params;
-
-    try {
-        if (!isValidId(id)) {
-            return res.status(400).send({ message: "Invalid order id" });
-        }
-
-        const order = await orderCollection.findOne({ _id: new ObjectId(id) });
-
-        if (!order) {
-            return res.status(404).send({ message: "Order not found" });
-        }
-
-        if (!isOwner(req, order.customerId)) {
-            return res.status(403).send({ message: "You can only cancel your own orders" });
-        }
-
-        if (order.status !== "pending") {
-            return res.status(409).send({ message: "Only pending orders can be cancelled" });
-        }
-
-        await orderCollection.updateOne(
-            { _id: new ObjectId(id) },
-            { $set: { status: "cancelled", cancelledAt: new Date(), updatedAt: new Date() } }
-        );
-
-        res.status(200).send({
-            message: "Order cancelled successfully"
-        });
-
-    } catch (err) {
-        console.error(err);
-        res.status(500).send({
-            message: "Could not cancel order"
-        });
-    }
-});
-
-// Get Vendor Orders.
-app.get("/getVendorOrders", requireAuth, requireRole("vendor"), async (req, res) => {
-    const vendorId = asString(req.query.vendorId);
-
-    try {
-        if (!isValidId(vendorId)) {
-            return res.status(400).send({ message: "vendorId query parameter is required" });
-        }
-
-        if (req.user.id !== vendorId) {
-            return res.status(403).send({ message: "You can only view orders for your own menu" });
-        }
-
-        const filter = { vendorId };
-
-        const status = asString(req.query.status);
-        if (status) {
-            if (!["pending", "accepted", "rejected", "cancelled"].includes(status)) {
-                return res.status(400).send({ message: "status must be pending, accepted, rejected or cancelled" });
-            }
-            filter.status = status;
-        }
-
-        const orders = await orderCollection.find(filter).sort({ createdAt: -1 }).toArray();
-
-        res.status(200).send({
-            message: "Vendor orders fetched successfully",
-            data: orders
-        });
-
-    } catch (err) {
-        console.error(err);
-        res.status(500).send({
-            message: "Could not fetch orders"
-        });
-    }
-});
-
-// Update Order Status — vendor accepts or rejects a pending order.
-app.patch("/updateOrderStatus/:id", requireAuth, requireRole("vendor"), async (req, res) => {
+// Accept / reject: the vendor who owns the order, pending only (atomic, like cancel).
+app.patch("/updateOrderStatus/:id", requireAuth, requireRole("vendor"), handle("Could not update order status", async (req, res) => {
     const { id } = req.params;
     const { status } = req.body;
-
-    try {
-        if (!isValidId(id)) {
-            return res.status(400).send({ message: "Invalid order id" });
-        }
-
-        if (status !== "accepted" && status !== "rejected") {
-            return res.status(400).send({ message: "status must be accepted or rejected" });
-        }
-
-        const order = await orderCollection.findOne({ _id: new ObjectId(id) });
-
-        if (!order) {
-            return res.status(404).send({ message: "Order not found" });
-        }
-
-        if (order.vendorId !== req.user.id) {
-            return res.status(403).send({ message: "You can only update orders for your own menu" });
-        }
-
-        if (order.status !== "pending") {
-            return res.status(409).send({ message: `Only pending orders can be updated (current: ${order.status})` });
-        }
-
-        await orderCollection.updateOne(
-            { _id: new ObjectId(id) },
-            { $set: { status, updatedAt: new Date() } }
-        );
-
-        res.status(200).send({
-            message: `Order ${status} successfully`
-        });
-
-    } catch (err) {
-        console.error(err);
-        res.status(500).send({
-            message: "Could not update order status"
-        });
+    if (!isValidId(id)) return res.status(400).send({ message: "Invalid order id" });
+    if (status !== "accepted" && status !== "rejected") {
+        return res.status(400).send({ message: "status must be accepted or rejected" });
     }
-});
+
+    const order = await orders.findOne({ _id: new ObjectId(id) }, { projection: { vendorId: 1, status: 1 } });
+    if (!order) return res.status(404).send({ message: "Order not found" });
+    if (order.vendorId !== req.user.id) return res.status(403).send({ message: "You can only update orders for your own menu" });
+
+    const result = await orders.updateOne(
+        { _id: new ObjectId(id), status: "pending" },
+        { $set: { status, updatedAt: new Date() } }
+    );
+    if (result.matchedCount === 0) {
+        return res.status(409).send({ message: `Only pending orders can be updated (current: ${order.status})` });
+    }
+    res.status(200).send({ message: `Order ${status} successfully` });
+}));
 
 // ---------------------------------------------------------------------------
 // USER APIs
 // ---------------------------------------------------------------------------
+const USER_LIST_FIELDS = { name: 1, email: 1, image: 1, role: 1, isBlocked: 1, phone: 1, createdAt: 1, subscriptionPlan: 1 };
 
-// Get Users (admin) — search by name/email, filter by role, paginate.
-app.get("/getUsers", verifyAdmin, async (req, res) => {
-    try {
-        const filter = {};
+app.get("/getUsers", verifyAdmin, handle("Could not fetch users", async (req, res) => {
+    const filter = {};
+    const search = asString(req.query.search);
+    if (search) filter.$or = [{ name: contains(search) }, { email: contains(search) }];
 
-        const search = asString(req.query.search);
-        if (search) {
-            const safe = escapeRegExp(search);
-            filter.$or = [
-                { name: { $regex: safe, $options: "i" } },
-                { email: { $regex: safe, $options: "i" } }
-            ];
+    const role = asString(req.query.role);
+    if (role) {
+        if (!["customer", "vendor", "admin"].includes(role.toLowerCase())) {
+            return res.status(400).send({ message: "role must be customer, vendor or admin" });
         }
-
-        const role = asString(req.query.role);
-        if (role) {
-            if (!["customer", "vendor", "admin"].includes(role.toLowerCase())) {
-                return res.status(400).send({ message: "role must be customer, vendor or admin" });
-            }
-            filter.role = roleFilter(role);
-        }
-
-        const { page, limit, skip } = getPagination(req.query);
-
-        const [users, total] = await Promise.all([
-            user.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).toArray(),
-            user.countDocuments(filter)
-        ]);
-
-        res.status(200).send({
-            message: "Users fetched successfully",
-            data: users.map((u) => ({ ...u, id: String(u._id) })),
-            total,
-            page,
-            limit,
-            totalPages: Math.max(Math.ceil(total / limit), 1)
-        });
-
-    } catch (err) {
-        console.error(err);
-        res.status(500).send({
-            message: "Could not fetch users"
-        });
+        filter.role = roleFilter(role);
     }
-});
 
-// Get Profile.
-app.get("/getProfile", requireAuth, async (req, res) => {
-    const id = asString(req.query.id);
+    const pg = getPagination(req.query);
+    const [items, total] = await Promise.all([
+        users.find(filter, { projection: USER_LIST_FIELDS }).sort({ createdAt: -1 }).skip(pg.skip).limit(pg.limit).toArray(),
+        users.countDocuments(filter),
+    ]);
+    sendPage(res, "Users fetched successfully", items.map((u) => ({ ...u, id: String(u._id) })), total, pg);
+}));
 
-    try {
-        if (!isValidId(id)) {
-            return res.status(400).send({ message: "id query parameter is required" });
-        }
+app.get("/getProfile", requireAuth, handle("Could not fetch profile", async (req, res) => {
+    const id = scopeId(req, asString(req.query.id));
+    const profile = await users.findOne({ _id: new ObjectId(id) });
+    if (!profile) return res.status(404).send({ message: "User not found" });
+    res.status(200).send({ message: "Profile fetched successfully", data: { ...profile, id: String(profile._id) } });
+}));
 
-        if (!isOwner(req, id)) {
-            return res.status(403).send({ message: "You can only view your own profile" });
-        }
-
-        const profile = await user.findOne({ _id: new ObjectId(id) });
-
-        if (!profile) {
-            return res.status(404).send({ message: "User not found" });
-        }
-
-        res.status(200).send({
-            message: "Profile fetched successfully",
-            data: { ...profile, id: String(profile._id) }
-        });
-
-    } catch (err) {
-        console.error(err);
-        res.status(500).send({
-            message: "Could not fetch profile"
-        });
+// Update Profile: basic fields only; role / isBlocked / subscription / email are rejected outright.
+app.patch("/updateProfile", requireAuth, handle("Could not update profile", async (req, res) => {
+    const forbidden = ["role", "isBlocked", "subscriptionPlan", "subscriptionExpiresAt", "email"].filter((f) => req.body[f] !== undefined);
+    if (forbidden.length) {
+        return res.status(403).send({ message: `You are not allowed to update: ${forbidden.join(", ")}` });
     }
-});
 
-// Update Profile — only basic fields; role / isBlocked / subscription stay protected.
-app.patch("/updateProfile", requireAuth, async (req, res) => {
-    const { id, name, image, phone, address } = req.body;
-
-    try {
-        if (!isValidId(id)) {
-            return res.status(400).send({ message: "id is required" });
-        }
-
-        if (!isOwner(req, id)) {
-            return res.status(403).send({ message: "You can only update your own profile" });
-        }
-
-        // Explicitly reject privileged fields instead of silently ignoring them.
-        const forbidden = ["role", "isBlocked", "subscriptionPlan", "subscriptionExpiresAt", "email"]
-            .filter((field) => req.body[field] !== undefined);
-
-        if (forbidden.length > 0) {
-            return res.status(403).send({
-                message: `You are not allowed to update: ${forbidden.join(", ")}`
-            });
-        }
-
-        const update = {};
-        if (typeof name === "string" && name.trim()) update.name = name.trim();
-        if (typeof image === "string" && image.trim()) update.image = image.trim();
-        if (typeof phone === "string" && phone.trim()) update.phone = phone.trim();
-        if (typeof address === "string" && address.trim()) update.address = address.trim();
-
-        if (Object.keys(update).length === 0) {
-            return res.status(400).send({
-                message: "Provide at least one of: name, image, phone, address"
-            });
-        }
-
-        update.updatedAt = new Date();
-
-        const result = await user.updateOne(
-            { _id: new ObjectId(id) },
-            { $set: update }
-        );
-
-        if (result.matchedCount === 0) {
-            return res.status(404).send({ message: "User not found" });
-        }
-
-        res.status(200).send({
-            message: "Profile updated successfully"
-        });
-
-    } catch (err) {
-        console.error(err);
-        res.status(500).send({
-            message: "Could not update profile"
-        });
+    const id = scopeId(req, asString(req.body.id));
+    const update = {};
+    for (const field of ["name", "image", "phone", "address"]) {
+        const v = asString(req.body[field]);
+        if (v) update[field] = v;
     }
-});
+    if (Object.keys(update).length === 0) {
+        return res.status(400).send({ message: "Provide at least one of: name, image, phone, address" });
+    }
 
-// Block / Unblock User (admin).
-app.patch("/blockUser/:id", verifyAdmin, async (req, res) => {
+    update.updatedAt = new Date();
+    const result = await users.updateOne({ _id: new ObjectId(id) }, { $set: update });
+    if (result.matchedCount === 0) return res.status(404).send({ message: "User not found" });
+    res.status(200).send({ message: "Profile updated successfully" });
+}));
+
+// Block / Unblock (admin). Optional feature, no marks, but kept working.
+app.patch("/blockUser/:id", verifyAdmin, handle("Could not update user", async (req, res) => {
     const { id } = req.params;
     const { isBlocked } = req.body;
+    if (!isValidId(id)) return res.status(400).send({ message: "Invalid user id" });
+    if (typeof isBlocked !== "boolean") return res.status(400).send({ message: "isBlocked must be true or false" });
+    if (id === req.user.id) return res.status(400).send({ message: "You can't block your own account" });
 
-    try {
-        if (!isValidId(id)) {
-            return res.status(400).send({ message: "Invalid user id" });
-        }
-
-        if (typeof isBlocked !== "boolean") {
-            return res.status(400).send({ message: "isBlocked must be true or false" });
-        }
-
-        const result = await user.updateOne(
-            { _id: new ObjectId(id) },
-            { $set: { isBlocked, updatedAt: new Date() } }
-        );
-
-        if (result.matchedCount === 0) {
-            return res.status(404).send({ message: "User not found" });
-        }
-
-        res.status(200).send({
-            message: isBlocked ? "User blocked successfully" : "User unblocked successfully"
-        });
-
-    } catch (err) {
-        console.error(err);
-        res.status(500).send({
-            message: "Could not update user"
-        });
-    }
-});
+    const result = await users.updateOne({ _id: new ObjectId(id) }, { $set: { isBlocked, updatedAt: new Date() } });
+    if (result.matchedCount === 0) return res.status(404).send({ message: "User not found" });
+    res.status(200).send({ message: isBlocked ? "User blocked successfully" : "User unblocked successfully" });
+}));
 
 // ---------------------------------------------------------------------------
-// DASHBOARD APIs
+// DASHBOARD APIs (counts use one aggregate each instead of many countDocuments)
 // ---------------------------------------------------------------------------
+app.get("/vendorDashboardStats", requireAuth, requireRole("vendor"), handle("Could not fetch vendor stats", async (req, res) => {
+    const vendorId = req.user.id;
+    const [pizzaCounts, orderCounts, vendor] = await Promise.all([
+        countByStatus(pizzas, { vendorId }),
+        countByStatus(orders, { vendorId }),
+        users.findOne({ _id: new ObjectId(vendorId) }, { projection: subscriptionProjection }),
+    ]);
 
-// Vendor Dashboard Statistics.
-app.get("/vendorDashboardStats", requireAuth, requireRole("vendor"), async (req, res) => {
-    const vendorId = asString(req.query.vendorId);
+    res.status(200).send({
+        message: "Vendor stats fetched successfully",
+        data: {
+            totalPizzas: sum(pizzaCounts),
+            activePizzas: pizzaCounts.approved ?? 0,
+            pendingPizzas: pizzaCounts.pending ?? 0, // new
+            totalOrders: sum(orderCounts),           // new
+            pendingOrders: orderCounts.pending ?? 0,
+            acceptedOrders: orderCounts.accepted ?? 0,
+            subscriptionPlan: isPremium(vendor) ? "premium" : "free",
+        },
+    });
+}));
 
-    try {
-        if (!isValidId(vendorId)) {
-            return res.status(400).send({ message: "vendorId query parameter is required" });
-        }
+app.get("/customerDashboardStats", requireAuth, handle("Could not fetch customer stats", async (req, res) => {
+    const counts = await countByStatus(orders, { customerId: scopeId(req, asString(req.query.customerId)) });
+    res.status(200).send({
+        message: "Customer stats fetched successfully",
+        data: {
+            totalOrders: sum(counts),
+            pendingOrders: counts.pending ?? 0,
+            acceptedOrders: counts.accepted ?? 0,
+            rejectedOrders: counts.rejected ?? 0,
+            cancelledOrders: counts.cancelled ?? 0, // new
+        },
+    });
+}));
 
-        if (req.user.id !== vendorId) {
-            return res.status(403).send({ message: "You can only view your own stats" });
-        }
+app.get("/adminDashboardStats", verifyAdmin, handle("Could not fetch admin stats", async (req, res) => {
+    const [roleRows, pizzaCounts, totalTransactions] = await Promise.all([
+        users.aggregate([{ $group: { _id: { $toLower: { $trim: { input: { $ifNull: ["$role", ""] } } } }, n: { $sum: 1 } } }]).toArray(),
+        countByStatus(pizzas, {}),
+        transactions.estimatedDocumentCount(),
+    ]);
+    const roles = Object.fromEntries(roleRows.map((r) => [r._id, r.n]));
 
-        const [totalPizzas, activePizzas, pendingOrders, acceptedOrders, premium] = await Promise.all([
-            addPizzaCollection.countDocuments({ vendorId }),
-            addPizzaCollection.countDocuments({ vendorId, status: "approved" }),
-            orderCollection.countDocuments({ vendorId, status: "pending" }),
-            orderCollection.countDocuments({ vendorId, status: "accepted" }),
-            isPremiumVendor(vendorId)
-        ]);
-
-        res.status(200).send({
-            message: "Vendor stats fetched successfully",
-            data: {
-                totalPizzas,
-                activePizzas,
-                pendingOrders,
-                acceptedOrders,
-                subscriptionPlan: premium ? "premium" : "free"
-            }
-        });
-
-    } catch (err) {
-        console.error(err);
-        res.status(500).send({
-            message: "Could not fetch vendor stats"
-        });
-    }
-});
-
-// Customer Dashboard Statistics.
-app.get("/customerDashboardStats", requireAuth, async (req, res) => {
-    const customerId = asString(req.query.customerId);
-
-    try {
-        if (!isValidId(customerId)) {
-            return res.status(400).send({ message: "customerId query parameter is required" });
-        }
-
-        if (!isOwner(req, customerId)) {
-            return res.status(403).send({ message: "You can only view your own stats" });
-        }
-
-        const [totalOrders, pendingOrders, acceptedOrders, rejectedOrders] = await Promise.all([
-            orderCollection.countDocuments({ customerId }),
-            orderCollection.countDocuments({ customerId, status: "pending" }),
-            orderCollection.countDocuments({ customerId, status: "accepted" }),
-            orderCollection.countDocuments({ customerId, status: "rejected" })
-        ]);
-
-        res.status(200).send({
-            message: "Customer stats fetched successfully",
-            data: { totalOrders, pendingOrders, acceptedOrders, rejectedOrders }
-        });
-
-    } catch (err) {
-        console.error(err);
-        res.status(500).send({
-            message: "Could not fetch customer stats"
-        });
-    }
-});
-
-// Admin Dashboard Statistics.
-app.get("/adminDashboardStats", verifyAdmin, async (req, res) => {
-    try {
-        const [totalUsers, totalVendors, totalCustomers, totalPizzas, pendingPizzas, totalTransactions] =
-            await Promise.all([
-                user.countDocuments(),
-                user.countDocuments({ role: roleFilter("vendor") }),
-                user.countDocuments({ role: roleFilter("customer") }),
-                addPizzaCollection.countDocuments(),
-                addPizzaCollection.countDocuments({ status: "pending" }),
-                transactionCollection.countDocuments()
-            ]);
-
-        res.status(200).send({
-            message: "Admin stats fetched successfully",
-            data: {
-                totalUsers,
-                totalVendors,
-                totalCustomers,
-                totalPizzas,
-                pendingPizzas,
-                totalTransactions
-            }
-        });
-
-    } catch (err) {
-        console.error(err);
-        res.status(500).send({
-            message: "Could not fetch admin stats"
-        });
-    }
-});
+    res.status(200).send({
+        message: "Admin stats fetched successfully",
+        data: {
+            totalUsers: sum(roles),
+            totalVendors: roles.vendor ?? 0,
+            totalCustomers: roles.customer ?? 0,
+            totalPizzas: sum(pizzaCounts),
+            pendingPizzas: pizzaCounts.pending ?? 0,
+            totalTransactions,
+        },
+    });
+}));
 
 // ---------------------------------------------------------------------------
-// SUBSCRIPTION API (information only — no payment integration)
+// SUBSCRIPTION (information only, no payment integration)
 // ---------------------------------------------------------------------------
+app.get("/getSubscription", requireAuth, requireRole("vendor"), handle("Could not fetch subscription", async (req, res) => {
+    const vendorId = req.user.id;
+    const vendor = await users.findOne({ _id: new ObjectId(vendorId) }, { projection: { name: 1, ...subscriptionProjection } });
+    if (!vendor) return res.status(404).send({ message: "Vendor not found" });
 
-// Get Subscription Information.
-app.get("/getSubscription", requireAuth, requireRole("vendor"), async (req, res) => {
-    const vendorId = asString(req.query.vendorId);
+    const premium = isPremium(vendor);
+    res.status(200).send({
+        message: "Subscription fetched successfully",
+        data: {
+            vendorId,
+            vendorName: vendor.name,
+            plan: premium ? "premium" : "free",
+            isPremium: premium,
+            expiresAt: premium ? vendor.subscriptionExpiresAt ?? null : null,
+            maxActiveMenuItems: premium ? null : FREE_PLAN_MAX_ACTIVE_ITEMS,
+        },
+    });
+}));
 
-    try {
-        if (!isValidId(vendorId)) {
-            return res.status(400).send({ message: "vendorId query parameter is required" });
-        }
+// ---------------------------------------------------------------------------
+// TRANSACTIONS (read-only; written only by a future verified payment flow)
+// ---------------------------------------------------------------------------
+app.get("/getTransactions", requireAuth, requireRole("admin", "vendor"), handle("Could not fetch transactions", async (req, res) => {
+    const asked = asString(req.query.vendorId);
+    if (asked && !isValidId(asked)) return res.status(400).send({ message: "vendorId must be a valid id" });
 
-        if (req.user.id !== vendorId) {
-            return res.status(403).send({ message: "You can only view your own subscription" });
-        }
-
-        const vendor = await user.findOne(
-            { _id: new ObjectId(vendorId) },
-            { projection: { name: 1, email: 1, subscriptionPlan: 1, subscriptionExpiresAt: 1 } }
-        );
-
-        if (!vendor) {
-            return res.status(404).send({ message: "Vendor not found" });
-        }
-
-        const premium = await isPremiumVendor(vendorId);
-
-        res.status(200).send({
-            message: "Subscription fetched successfully",
-            data: {
-                vendorId,
-                vendorName: vendor.name,
-                plan: premium ? "premium" : "free",
-                isPremium: premium,
-                expiresAt: premium && vendor.subscriptionExpiresAt ? vendor.subscriptionExpiresAt : null,
-                maxActiveMenuItems: premium ? null : 3
-            }
-        });
-
-    } catch (err) {
-        console.error(err);
-        res.status(500).send({
-            message: "Could not fetch subscription"
-        });
+    const filter = {};
+    if (req.user.role === "vendor") {
+        if (asked && asked !== req.user.id) return res.status(403).send({ message: "You can only view your own transactions" });
+        filter.vendorId = req.user.id;
+    } else if (asked) {
+        filter.vendorId = asked; // admin, optionally scoped to one vendor
     }
-});
+
+    const items = await transactions.find(filter).sort({ createdAt: -1 }).toArray();
+    const vendorIds = [...new Set(items.map((t) => t.vendorId))].filter(isValidId);
+    const vendors = vendorIds.length
+        ? await users.find({ _id: { $in: vendorIds.map((v) => new ObjectId(v)) } }, { projection: { name: 1, email: 1 } }).toArray()
+        : [];
+    const byId = new Map(vendors.map((v) => [String(v._id), v]));
+
+    res.status(200).send({
+        message: "Transactions fetched successfully",
+        data: items.map((t) => {
+            const v = byId.get(t.vendorId);
+            return { ...t, vendor: v ? { id: String(v._id), name: v.name, email: v.email } : { id: t.vendorId } };
+        }),
+    });
+}));
 
 // ---------------------------------------------------------------------------
-// TRANSACTION API (read-only list)
+// Fallbacks (keep these last)
 // ---------------------------------------------------------------------------
+app.use((req, res) => res.status(404).send({ message: "Route not found" }));
 
-// Get Transactions — read-only; records are only ever written by a future
-// verified payment flow, and there is intentionally no write endpoint here.
-app.get("/getTransactions", requireAuth, async (req, res) => {
-    const vendorId = asString(req.query.vendorId);
-
-    try {
-        if (vendorId && !isValidId(vendorId)) {
-            return res.status(400).send({ message: "vendorId must be a valid id" });
-        }
-
-        const filter = {};
-
-        if (req.user.role === "admin") {
-            // Admins may view every vendor's transactions (optionally scoped).
-            if (vendorId) filter.vendorId = vendorId;
-        } else if (req.user.role === "vendor") {
-            // Vendors only ever see their own.
-            if (vendorId && vendorId !== req.user.id) {
-                return res.status(403).send({ message: "You can only view your own transactions" });
-            }
-            filter.vendorId = req.user.id;
-        } else {
-            return res.status(403).send({ message: "You don't have permission to view transactions" });
-        }
-
-        const transactions = await transactionCollection.find(filter).sort({ createdAt: -1 }).toArray();
-
-        // Attach vendor information to each transaction.
-        const vendorIds = [...new Set(transactions.map((t) => t.vendorId))].filter(isValidId);
-        const vendors = vendorIds.length > 0
-            ? await user.find({ _id: { $in: vendorIds.map((vid) => new ObjectId(vid)) } }).toArray()
-            : [];
-        const vendorsById = new Map(vendors.map((v) => [String(v._id), v]));
-
-        res.status(200).send({
-            message: "Transactions fetched successfully",
-            data: transactions.map((t) => {
-                const vendor = vendorsById.get(t.vendorId);
-                return {
-                    ...t,
-                    vendor: vendor
-                        ? { id: String(vendor._id), name: vendor.name, email: vendor.email }
-                        : { id: t.vendorId }
-                };
-            })
-        });
-
-    } catch (err) {
-        console.error(err);
-        res.status(500).send({
-            message: "Could not fetch transactions"
-        });
-    }
+// Malformed JSON bodies etc. come here instead of leaking a stack trace.
+app.use((err, req, res, next) => {
+    if (err.type === "entity.parse.failed") return res.status(400).send({ message: "Invalid JSON body" });
+    console.error(err);
+    res.status(500).send({ message: "Something went wrong" });
 });
 
-// Unknown routes → JSON 404 (must stay after every route above).
-app.use((req, res) => {
-    res.status(404).send({ message: "Route not found" });
-});
-
-app.listen(port, () => {
-    console.log(`PizzaHub app listening on port ${port}`)
-})
+// Serverless hosts (Vercel) import the app instead of listening on a port.
+export default app;
+if (!process.env.VERCEL) {
+    app.listen(PORT, () => console.log(`PizzaHub API listening on port ${PORT}`));
+}
