@@ -23,7 +23,36 @@ if (!process.env.MONGODB_URI) {
 }
 const client = new MongoClient(process.env.MONGODB_URI);
 
+const verifyToken = async (req, res, next) => {
+    try {
+        const authHeader = req.headers.authorization;
 
+        if (!authHeader?.startsWith("Bearer ")) {
+            return res.status(401).send({
+                msg: "Unauthorized"
+            });
+        }
+
+        const token = authHeader.split(" ")[1];
+
+        const JWKS = createRemoteJWKSet(
+            new URL(process.env.ClintAuthJwksApi)
+        );
+
+        const { payload } = await jwtVerify(token, JWKS);
+
+        req.user = payload;
+
+        next();
+
+    } catch (error) {
+        console.error("JWT Verification Error:", error);
+
+        return res.status(401).send({
+            msg: "Invalid or expired token"
+        });
+    }
+};
 
 async function connectToMongoDB() {
   try {
