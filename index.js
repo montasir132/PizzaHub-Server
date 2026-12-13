@@ -1,12 +1,19 @@
-import express from 'express'
-const app = express()
-const port = process.env.PORT || 5000
+import "dotenv/config";
+import express from "express";
+import cors from "cors";
+import { MongoClient, ObjectId } from "mongodb";
+import { createRemoteJWKSet, jwtVerify } from "jose";
 
 
-app.get('/', (req, res) => {
-  res.send('PizzaHub!')
-})
+const app = express();
+const port = process.env.PORT || 8000;
 
-app.listen(port, () => {
-  console.log(`PizzaHub app listening on port ${port}`)
-})
+const corsOptions = {
+    origin: process.env.CLIENT_URL || "http://localhost:3000",
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE"],
+    credentials: true,
+};
+
+app.use(cors(corsOptions));
+app.use(express.json());
+
