@@ -1157,8 +1157,7 @@ app.get("/getSubscriptionPayments", verifyAdmin, handle("Could not fetch subscri
     const vendorIds = [...new Set(rows.map((tx) => tx.vendorId).filter(Boolean))];
     const vendors = vendorIds.length
         ? await users
-              .find({ _id: { $in: vendorIds.map((id) => new ObjectId(id)) } })
-              .projection({ name: 1, email: 1 })
+              .find({ _id: { $in: vendorIds.map((id) => new ObjectId(id)) } }, { projection: { name: 1, email: 1 } })
               .toArray()
         : [];
     const vendorById = new Map(vendors.map((v) => [String(v._id), v]));
@@ -1364,6 +1363,28 @@ app.post("/rejectSubscriptionPayment", verifyAdmin, handle("Could not reject pay
     });
 }));
 
+/**
+ * Resolves the payment intent to refund for a checkout session.
+ * Basil-era subscription checkouts expose NEITHER session.payment_intent NOR
+ * invoice.payment_intent — walk session → subscription → invoice → invoice
+ * payment instead. Returns null when nothing refundable is found.
+ */
+const resolvePaymentIntent = async (session) => {
+    if (session.payment_intent) {
+        return typeof session.payment_intent === "string" ? session.payment_intent : session.payment_intent.id;
+    }
+    const subId = typeof session.subscription === "string" ? session.subscription : session.subscription?.id;
+    if (!subId) return null;
+    const sub = await stripe.subscriptions.retrieve(subId);
+    const invId = typeof sub.latest_invoice === "string" ? sub.latest_invoice : sub.latest_invoice?.id;
+    if (!invId) return null;
+    const payments = await stripe.invoicePayments.list({ invoice: invId, limit: 10 });
+    const paid = payments.data.find((p) => p.payment?.type === "payment_intent" && p.status === "paid")
+        ?? payments.data.find((p) => p.payment?.type === "payment_intent");
+    const pi = paid?.payment?.payment_intent;
+    return typeof pi === "string" ? pi : pi?.id ?? null;
+};
+
 // POST /refundSubscriptionPayment { transactionId } — admin issues a FULL
 // refund through Stripe. Deliberately separate from approval/rejection:
 // refunding never changes the approval decision. Duplicate protection is the
@@ -1388,12 +1409,11 @@ app.post("/refundSubscriptionPayment", verifyAdmin, handle("Could not refund pay
 
     try {
         const session = await stripe.checkout.sessions.retrieve(tx.stripeSessionId);
-        const paymentIntent =
-            typeof session.payment_intent === "string" ? session.payment_intent : session.payment_intent?.id ?? null;
+        const paymentIntent = await resolvePaymentIntent(session);
         if (!paymentIntent) {
             await transactions.updateOne(
                 { _id: tx._id, refundStatus: "pending" },
-                { $set: { refundStatus: "failed", refundError: "Checkout session has no payment intent" } }
+                { $set: { refundStatus: "failed", refundError: "Could not locate the payment to refund" } }
             );
             return res.status(409).send({ message: "This checkout session has no payment to refund" });
         }
