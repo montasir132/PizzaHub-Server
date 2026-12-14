@@ -3,6 +3,7 @@ import express from "express";
 import cors from "cors";
 import { MongoClient, ObjectId } from "mongodb";
 import { createRemoteJWKSet, jwtVerify } from "jose";
+import Stripe from "stripe";
 
 const { MONGODB_URI, PORT = 8000 } = process.env;
 
@@ -50,7 +51,24 @@ app.use(cors({
     maxAge: 86400, // browsers cache the preflight for a day
 }));
 
+// Stripe verifies its webhook signature against the exact bytes it sent, so
+// /webhook must read the body BEFORE express.json() consumes the stream.
+// Path-scoped: every other route still goes through express.json() as before.
+app.use("/webhook", express.raw({ type: "application/json" }));
+
 app.use(express.json({ limit: "1mb" }));
+
+// ---------------------------------------------------------------------------
+// Stripe (Checkout verification + recurring-billing webhook)
+// ---------------------------------------------------------------------------
+const stripeKey = process.env.STRIPE_SECRET_KEY;
+const stripeWebhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
+const premiumPriceId = process.env.STRIPE_PREMIUM_PRICE_ID;
+
+if (!stripeKey) {
+    console.warn("STRIPE_SECRET_KEY is not set: /verifyCheckout and /webhook will be unavailable.");
+}
+const stripe = stripeKey ? new Stripe(stripeKey) : null;
 
 // ---------------------------------------------------------------------------
 // Database
@@ -79,6 +97,12 @@ try {
         orders.createIndex({ customerId: 1, createdAt: -1 }),
         orders.createIndex({ vendorId: 1, createdAt: -1 }),
         transactions.createIndex({ vendorId: 1, createdAt: -1 }),
+        // One transaction row per Stripe session: makes /verifyCheckout idempotent
+        // even under a race between the API call and the webhook.
+        transactions.createIndex(
+            { stripeSessionId: 1 },
+            { unique: true, partialFilterExpression: { stripeSessionId: { $exists: true } } }
+        ),
     ]);
 } catch (err) {
     console.warn("Could not create indexes:", err.message);
@@ -149,13 +173,38 @@ const attachVendorNames = async (items) => {
     return items.map((p) => ({ ...p, vendorName: names.get(p.vendorId) ?? null }));
 };
 
-// Subscription state lives on the user document (written later by Stripe).
-const isPremium = (vendor) =>
-    !!vendor &&
-    vendor.subscriptionPlan === "premium" &&
-    (!vendor.subscriptionExpiresAt || new Date(vendor.subscriptionExpiresAt).getTime() > Date.now());
+// Subscription state lives on the user document and is written ONLY by the
+// verified Stripe flow (/verifyCheckout + the /webhook events).
+const PREMIUM_SUBSCRIPTION_STATUSES = ["active", "trialing"];
+const isPremium = (vendor) => {
+    if (!vendor || vendor.subscriptionPlan !== "premium") return false;
+    // subscriptionStatus is kept current by the webhook and wins when present
+    // (past_due / canceled → not premium). Older records without it fall back
+    // to the expiry date.
+    if (vendor.subscriptionStatus) return PREMIUM_SUBSCRIPTION_STATUSES.includes(vendor.subscriptionStatus);
+    return !vendor.subscriptionExpiresAt || new Date(vendor.subscriptionExpiresAt).getTime() > Date.now();
+};
 
-const subscriptionProjection = { subscriptionPlan: 1, subscriptionExpiresAt: 1 };
+const subscriptionProjection = { subscriptionPlan: 1, subscriptionStatus: 1, subscriptionExpiresAt: 1 };
+
+// Free plan: at most 3 listings that count toward the menu (pending or approved,
+// so stockpiling pending pizzas can't be used to jump past the limit later).
+// Premium: unlimited. Used by add-pizza AND every admin path that flips a pizza
+// to "approved".
+const activeListingsMatch = (vendorId, excludeId) => ({
+    vendorId,
+    status: { $in: ["pending", "approved"] },
+    ...(excludeId ? { _id: { $ne: new ObjectId(excludeId) } } : {}),
+});
+
+/** True when granting/adding one more listing would take a free vendor past the cap. */
+const freePlanLimitReached = async (vendorId, excludeId) => {
+    if (!isValidId(vendorId)) return false; // legacy row with a broken vendorId: don't 500
+    const vendor = await users.findOne({ _id: new ObjectId(vendorId) }, { projection: subscriptionProjection });
+    if (isPremium(vendor)) return false;
+    const others = await pizzas.countDocuments(activeListingsMatch(vendorId, excludeId));
+    return others >= FREE_PLAN_MAX_ACTIVE_ITEMS;
+};
 
 // ---------------------------------------------------------------------------
 // Auth middleware (one verifier for everything)
@@ -243,15 +292,11 @@ app.post("/addPizzaCollection", requireAuth, requireRole("vendor"), handle("Coul
         return res.status(400).send({ message: "images must be a non-empty array of image URLs" });
     }
 
-    // Free vendors: at most 3 active (approved) items. Premium: unlimited.
-    const vendor = await users.findOne({ _id: new ObjectId(vendorId) }, { projection: subscriptionProjection });
-    if (!isPremium(vendor)) {
-        const activeCount = await pizzas.countDocuments({ vendorId, status: "approved" });
-        if (activeCount >= FREE_PLAN_MAX_ACTIVE_ITEMS) {
-            return res.status(403).send({
-                message: `Free vendors can have at most ${FREE_PLAN_MAX_ACTIVE_ITEMS} active menu items. Upgrade to Premium for unlimited items.`,
-            });
-        }
+    // Free vendors: at most 3 listings (pending or approved). Premium: unlimited.
+    if (await freePlanLimitReached(vendorId)) {
+        return res.status(403).send({
+            message: `Free vendors can have at most ${FREE_PLAN_MAX_ACTIVE_ITEMS} active menu items. Upgrade to Premium for unlimited items.`,
+        });
     }
 
     const now = new Date();
@@ -384,13 +429,23 @@ app.get("/getAdminPizzaCollection", verifyAdmin, handle("Could not fetch pizzas"
     sendPage(res, "Admin pizzas fetched successfully", await attachVendorNames(items), total, pg);
 }));
 
-// Admin review: approve or reject.
+// Admin review: approve or reject. Approval re-checks the free-plan cap so a
+// vendor can't exceed 3 listings by parking them in "pending" first.
 app.patch("/reviewPizzaCollection/:id", verifyAdmin, handle("Could not review pizza", async (req, res) => {
     const { id } = req.params;
     const { status, note } = req.body;
     if (!isValidId(id)) return res.status(400).send({ message: "Invalid pizza id" });
     if (status !== "approved" && status !== "rejected") {
         return res.status(400).send({ message: "status must be approved or rejected" });
+    }
+
+    const pizza = await pizzas.findOne({ _id: new ObjectId(id) }, { projection: { vendorId: 1, status: 1 } });
+    if (!pizza) return res.status(404).send({ message: "Pizza not found" });
+
+    if (status === "approved" && (await freePlanLimitReached(pizza.vendorId, id))) {
+        return res.status(403).send({
+            message: `Free vendors can have at most ${FREE_PLAN_MAX_ACTIVE_ITEMS} active menu items. This approval would exceed the limit.`,
+        });
     }
 
     const result = await pizzas.updateOne(
@@ -408,6 +463,16 @@ app.patch("/updatePizzaStatusCollection/:id", verifyAdmin, handle("Could not upd
     if (!isValidId(id)) return res.status(400).send({ message: "Invalid pizza id" });
     if (status !== "approved" && status !== "inactive") {
         return res.status(400).send({ message: "status must be approved or inactive" });
+    }
+
+    const pizza = await pizzas.findOne({ _id: new ObjectId(id) }, { projection: { vendorId: 1, status: 1 } });
+    if (!pizza) return res.status(404).send({ message: "Pizza not found" });
+
+    // Re-approving an inactive pizza counts like an approval for the free cap.
+    if (status === "approved" && pizza.status !== "approved" && (await freePlanLimitReached(pizza.vendorId, id))) {
+        return res.status(403).send({
+            message: `Free vendors can have at most ${FREE_PLAN_MAX_ACTIVE_ITEMS} active menu items. This would exceed the limit.`,
+        });
     }
 
     const update = { status, updatedAt: new Date() };
@@ -608,7 +673,12 @@ app.get("/getProfile", requireAuth, handle("Could not fetch profile", async (req
 
 // Update Profile: basic fields only; role / isBlocked / subscription / email are rejected outright.
 app.patch("/updateProfile", requireAuth, handle("Could not update profile", async (req, res) => {
-    const forbidden = ["role", "isBlocked", "subscriptionPlan", "subscriptionExpiresAt", "email"].filter((f) => req.body[f] !== undefined);
+    const forbidden = [
+        "role", "isBlocked", "email",
+        // Premium is only ever granted by the verified Stripe flow, never by a profile update.
+        "subscriptionPlan", "subscriptionStatus", "subscriptionExpiresAt", "subscriptionStartedAt",
+        "stripeCustomerId", "stripeSubscriptionId", "subscriptionPriceId",
+    ].filter((f) => req.body[f] !== undefined);
     if (forbidden.length) {
         return res.status(403).send({ message: `You are not allowed to update: ${forbidden.join(", ")}` });
     }
@@ -703,29 +773,338 @@ app.get("/adminDashboardStats", verifyAdmin, handle("Could not fetch admin stats
 }));
 
 // ---------------------------------------------------------------------------
-// SUBSCRIPTION (information only, no payment integration)
+// SUBSCRIPTION (read-only view of the plan state written by the Stripe flow)
 // ---------------------------------------------------------------------------
+
+// Stripe's raw status → the four values the dashboard renders
+// (active | inactive | cancelled | past_due).
+const DASHBOARD_SUBSCRIPTION_STATUSES = ["active", "inactive", "cancelled", "past_due"];
+const displaySubscriptionStatus = (vendor, premium) => {
+    const raw = String(vendor.subscriptionStatus ?? "").trim().toLowerCase();
+    const mapped = raw === "canceled" ? "cancelled" : raw === "trialing" ? "active" : raw;
+    if (DASHBOARD_SUBSCRIPTION_STATUSES.includes(mapped)) return mapped;
+    return premium ? "active" : "inactive";
+};
+
 app.get("/getSubscription", requireAuth, requireRole("vendor"), handle("Could not fetch subscription", async (req, res) => {
     const vendorId = req.user.id;
-    const vendor = await users.findOne({ _id: new ObjectId(vendorId) }, { projection: { name: 1, ...subscriptionProjection } });
+    const vendor = await users.findOne(
+        { _id: new ObjectId(vendorId) },
+        { projection: { name: 1, ...subscriptionProjection, subscriptionStartedAt: 1, subscriptionApprovalStatus: 1 } }
+    );
     if (!vendor) return res.status(404).send({ message: "Vendor not found" });
 
     const premium = isPremium(vendor);
+    // plan = what they are subscribed to; isPremium = whether it is usable right now.
+    const plan = vendor.subscriptionPlan === "premium" ? "premium" : "free";
+
+    // Latest payment record drives payment/approval display on the vendor page
+    // (falls back to the user-level gate for records from before this flow).
+    const latest = await transactions
+        .find({ vendorId })
+        .sort({ createdAt: -1 })
+        .limit(1)
+        .toArray();
+
     res.status(200).send({
         message: "Subscription fetched successfully",
         data: {
             vendorId,
             vendorName: vendor.name,
-            plan: premium ? "premium" : "free",
+            plan,
             isPremium: premium,
-            expiresAt: premium ? vendor.subscriptionExpiresAt ?? null : null,
+            status: displaySubscriptionStatus(vendor, premium),
+            startedAt: vendor.subscriptionStartedAt ?? null,
+            expiresAt: plan === "premium" ? vendor.subscriptionExpiresAt ?? null : null,
             maxActiveMenuItems: premium ? null : FREE_PLAN_MAX_ACTIVE_ITEMS,
+            approvalStatus: latest[0]?.approvalStatus ?? vendor.subscriptionApprovalStatus ?? null,
+            paymentStatus: latest[0]?.paymentStatus ?? null,
+            refundStatus: latest[0]?.refundStatus ?? null,
+            paymentAmount: latest[0]?.amountTotal ?? null,
+            paymentCurrency: latest[0]?.currency ?? null,
+            paymentAt: latest[0]?.createdAt ?? null,
         },
     });
 }));
 
 // ---------------------------------------------------------------------------
-// TRANSACTIONS (read-only; written only by a future verified payment flow)
+// STRIPE: verified Checkout activation + recurring-billing webhook
+// ---------------------------------------------------------------------------
+// The client only ever sends a session id. Every fact used to grant premium is
+// re-read from the Stripe API below, so a forged payload can never activate it.
+
+const priceIdOf = (subscription) => subscription?.items?.data?.[0]?.price?.id ?? null;
+// Newer Stripe API versions moved current_period_end from the subscription
+// onto its items; read whichever is present.
+const periodEndOf = (subscription) =>
+    subscription?.current_period_end ?? subscription?.items?.data?.[0]?.current_period_end ?? null;
+
+/**
+ * Records a verified Stripe payment as PENDING admin approval and stores the
+ * Stripe ids on the user. Premium is NOT granted here — an admin must approve
+ * the payment first (/approveSubscriptionPayment). Idempotent by stripeSessionId:
+ * a re-verification or a racing webhook can never duplicate the row, and a
+ * session that was already approved is never downgraded back to pending.
+ */
+const recordSubscriptionPayment = async (userId, session, subscription) => {
+    const now = new Date();
+    const customerId = typeof session.customer === "string" ? session.customer : session.customer?.id ?? null;
+
+    // Re-verification of an already-approved session must not reset the gate.
+    const existingTx = await transactions.findOne(
+        { stripeSessionId: session.id },
+        { projection: { approvalStatus: 1 } }
+    );
+    if (existingTx?.approvalStatus !== "approved") {
+        await users.updateOne({ _id: new ObjectId(userId) }, {
+            $set: {
+                stripeCustomerId: customerId,
+                stripeSubscriptionId: subscription.id,
+                subscriptionPriceId: priceIdOf(subscription),
+                subscriptionApprovalStatus: "pending",
+                updatedAt: now,
+            },
+        });
+    }
+
+    await transactions.updateOne(
+        { stripeSessionId: session.id },
+        {
+            $setOnInsert: {
+                userId,
+                vendorId: userId, // /getTransactions scopes rows by vendorId
+                vendorName: session.customer_details?.name ?? null, // denormalised for the admin list
+                customerEmail: session.customer_details?.email ?? session.customer_email ?? null,
+                stripeSessionId: session.id,
+                stripeCustomerId: customerId,
+                stripeSubscriptionId: subscription.id,
+                amountTotal: session.amount_total,
+                currency: session.currency,
+                paymentStatus: session.payment_status,
+                subscriptionPlan: "premium",
+                approvalStatus: "pending",
+                createdAt: now,
+            },
+        },
+        { upsert: true }
+    );
+};
+
+/** Maps a Stripe Subscription back to the PizzaHub user that bought it. */
+const findSubscriber = async (subscription) => {
+    const metaId = subscription.metadata?.userId ?? subscription.metadata?.vendorId;
+    if (isValidId(metaId)) {
+        const byMeta = await users.findOne({ _id: new ObjectId(metaId) });
+        if (byMeta) return byMeta;
+    }
+    const bySub = await users.findOne({ stripeSubscriptionId: subscription.id });
+    if (bySub) return bySub;
+    const customerId = typeof subscription.customer === "string" ? subscription.customer : subscription.customer?.id;
+    return customerId ? users.findOne({ stripeCustomerId: customerId }) : null;
+};
+
+/** Syncs one Stripe Subscription onto the user doc: status + renewal date + ids. */
+const syncSubscriptionState = async (userId, subscription) => {
+    const update = {
+        subscriptionStatus: subscription.status,
+        stripeSubscriptionId: subscription.id,
+        updatedAt: new Date(),
+    };
+    const priceId = priceIdOf(subscription);
+    if (priceId) update.subscriptionPriceId = priceId;
+    if (PREMIUM_SUBSCRIPTION_STATUSES.includes(subscription.status)) {
+        // Premium is ONLY granted by an admin approval — a live Stripe
+        // subscription alone must never activate it (payments can still be
+        // pending or rejected). Vendors approved before this gate existed
+        // keep their plan via the subscriptionPlan fallback.
+        const current = await users.findOne(
+            { _id: userId },
+            { projection: { subscriptionApprovalStatus: 1, subscriptionPlan: 1 } }
+        );
+        if (current?.subscriptionApprovalStatus === "approved" || current?.subscriptionPlan === "premium") {
+            update.subscriptionPlan = "premium"; // only ever written by this server
+            const periodEnd = periodEndOf(subscription);
+            if (periodEnd) update.subscriptionExpiresAt = new Date(periodEnd * 1000);
+        }
+    }
+    await users.updateOne({ _id: userId }, { $set: update });
+};
+
+// POST /verifyCheckout { session_id } — activates premium after a Stripe Checkout payment.
+// requireAuth + vendor role establish who is asking; the session itself must prove
+// it was created for that same vendor (metadata.userId) and actually paid.
+app.post("/verifyCheckout", requireAuth, requireRole("vendor"), handle("Could not verify checkout", async (req, res) => {
+    const sessionId = asString(req.body.session_id);
+    if (!sessionId) return res.status(400).send({ message: "session_id is required" });
+    if (!stripe) return res.status(500).send({ message: "Stripe is not configured on the server" });
+
+    let session;
+    try {
+        session = await stripe.checkout.sessions.retrieve(sessionId, { expand: ["subscription"] });
+    } catch (err) {
+        if (err?.type === "StripeInvalidRequestError" || err?.code === "resource_missing") {
+            return res.status(404).send({ message: "Checkout session not found" });
+        }
+        throw err; // → handle() 500
+    }
+
+    // 1. The session must belong to the signed-in vendor (metadata set at creation;
+    //    the spec uses userId, the frontend's checkout route writes vendorId — accept either).
+    const sessionUserId = session.metadata?.userId ?? session.metadata?.vendorId;
+    if (sessionUserId !== req.user.id) {
+        return res.status(403).send({ message: "This checkout session does not belong to you" });
+    }
+    // 2. Only subscription checkouts grant premium.
+    if (session.mode !== "subscription") {
+        return res.status(400).send({ message: "Invalid checkout session: subscription mode required" });
+    }
+    // 3. Payment must have actually gone through.
+    if (session.status !== "complete") {
+        return res.status(409).send({ message: "Checkout session is still pending" });
+    }
+    if (session.payment_status !== "paid") {
+        return res.status(402).send({ message: "Payment for this checkout session has not been completed" });
+    }
+
+    const subscription = session.subscription;
+    if (!subscription || typeof subscription === "string" || !subscription.id) {
+        return res.status(400).send({ message: "Checkout session has no subscription" });
+    }
+    // 4. The subscription itself must be live.
+    if (!PREMIUM_SUBSCRIPTION_STATUSES.includes(subscription.status)) {
+        return res.status(402).send({ message: `Subscription is not active (status: ${subscription.status})` });
+    }
+    // 5. ...and it must be the premium price we sell.
+    if (premiumPriceId && priceIdOf(subscription) !== premiumPriceId) {
+        return res.status(400).send({ message: "This checkout session is not for the premium plan" });
+    }
+
+    await recordSubscriptionPayment(req.user.id, session, subscription);
+
+    // Report the CURRENT approval state — re-verifying an already-approved
+    // session says "approved", a fresh payment says "pending".
+    const tx = await transactions.findOne(
+        { stripeSessionId: session.id },
+        { projection: { approvalStatus: 1 } }
+    );
+    const approvalStatus = tx?.approvalStatus ?? "pending";
+    res.status(200).send({
+        success: true,
+        message: approvalStatus === "approved"
+            ? "Premium subscription is active."
+            : "Payment verified — waiting for admin approval.",
+        subscription: {
+            plan: approvalStatus === "approved" ? "premium" : "free",
+            approvalStatus,
+            paymentStatus: session.payment_status,
+        },
+    });
+}));
+
+// POST /webhook — Stripe sends signed events here (raw body: see the express.raw
+// mount above the JSON parser). Recurring billing lives entirely in these events:
+// the initial Checkout can't tell us about renewals, failed payments or cancels.
+app.post("/webhook", handle("Could not process webhook", async (req, res) => {
+    if (!stripe || !stripeWebhookSecret) {
+        return res.status(500).send({ message: "Stripe webhook is not configured (set STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET)" });
+    }
+
+    // Signature check: recomputed from the exact bytes Stripe sent. Reject anything else.
+    let event;
+    try {
+        event = stripe.webhooks.constructEvent(req.body, req.headers["stripe-signature"] || "", stripeWebhookSecret);
+    } catch (err) {
+        return res.status(400).send({ message: `Webhook signature verification failed: ${err.message}` });
+    }
+
+    switch (event.type) {
+        // First payment completed → activate premium + record the transaction.
+        case "checkout.session.completed": {
+            const session = event.data.object;
+            const userId = session.metadata?.userId ?? session.metadata?.vendorId; // spec vs frontend key
+            const subId = typeof session.subscription === "string" ? session.subscription : session.subscription?.id;
+            if (session.mode !== "subscription" || session.payment_status !== "paid" || !isValidId(userId) || !subId) {
+                console.warn(`Webhook ${event.id}: session ${session.id} is not an activatable premium purchase`);
+                break;
+            }
+            const subscription = await stripe.subscriptions.retrieve(subId);
+            if (!PREMIUM_SUBSCRIPTION_STATUSES.includes(subscription.status)) break;
+            if (premiumPriceId && priceIdOf(subscription) !== premiumPriceId) {
+                console.warn(`Webhook ${event.id}: session ${session.id} is not for the premium price`);
+                break;
+            }
+            // Records the payment as pending admin approval (same path as
+            // /verifyCheckout — whichever arrives first wins the upsert).
+            await recordSubscriptionPayment(userId, session, subscription);
+            break;
+        }
+
+        // Renewals, plan changes, first payments → keep status + renewal date in sync.
+        case "customer.subscription.created":
+        case "customer.subscription.updated":
+        case "invoice.paid": {
+            let subscription = event.data.object;
+            if (event.type === "invoice.paid") {
+                // Invoices carry their subscription under parent... (new API) or subscription (old).
+                const subId = subscription.parent?.subscription_details?.subscription ?? subscription.subscription;
+                if (!subId) break; // one-off invoice, not subscription billing
+                subscription = await stripe.subscriptions.retrieve(subId);
+            }
+            const user = await findSubscriber(subscription);
+            if (!user) {
+                console.warn(`Webhook ${event.id}: no user mapped to subscription ${subscription.id}`);
+                break;
+            }
+            await syncSubscriptionState(user._id, subscription);
+            break;
+        }
+
+        // A recurring payment failed: the signed invoice already says so, so mark
+        // it immediately instead of waiting for Stripe's retry state to catch up.
+        // (No API round-trip: the event itself is the source of truth here.)
+        case "invoice.payment_failed": {
+            const invoice = event.data.object;
+            const subId = invoice.parent?.subscription_details?.subscription ?? invoice.subscription;
+            if (!subId) break; // one-off invoice, not subscription billing
+            const user = await findSubscriber({ id: subId, customer: invoice.customer });
+            if (!user) {
+                console.warn(`Webhook ${event.id}: no user mapped to subscription ${subId}`);
+                break;
+            }
+            await users.updateOne(
+                { _id: user._id },
+                { $set: { subscriptionStatus: "past_due", updatedAt: new Date() } }
+            );
+            break;
+        }
+
+        // Canceled → premium ends immediately.
+        case "customer.subscription.deleted": {
+            const user = await findSubscriber(event.data.object);
+            if (!user) break;
+            await users.updateOne(
+                { _id: user._id },
+                {
+                    $set: {
+                        subscriptionPlan: "free",
+                        subscriptionStatus: "canceled",
+                        subscriptionExpiresAt: new Date(),
+                        updatedAt: new Date(),
+                    },
+                }
+            );
+            break;
+        }
+
+        default:
+            break; // unhandled event types are acknowledged so Stripe stops retrying them
+    }
+
+    res.status(200).send({ received: true });
+}));
+
+// ---------------------------------------------------------------------------
+// TRANSACTIONS (read-only; written only by the verified Stripe flow above)
 // ---------------------------------------------------------------------------
 app.get("/getTransactions", requireAuth, requireRole("admin", "vendor"), handle("Could not fetch transactions", async (req, res) => {
     const asked = asString(req.query.vendorId);
@@ -753,6 +1132,300 @@ app.get("/getTransactions", requireAuth, requireRole("admin", "vendor"), handle(
             return { ...t, vendor: v ? { id: String(v._id), name: v.name, email: v.email } : { id: t.vendorId } };
         }),
     });
+}));
+
+// GET /getSubscriptionPayments — admin list of subscription payment records
+// (latest decision first). Real records only; an empty array is the expected
+// state before the first checkout. Optional ?approvalStatus= filters.
+app.get("/getSubscriptionPayments", verifyAdmin, handle("Could not fetch subscription payments", async (req, res) => {
+    const filter = {};
+    const approvalStatus = asString(req.query?.approvalStatus);
+    if (approvalStatus) {
+        if (!["pending", "approved", "rejected"].includes(approvalStatus)) {
+            return res.status(400).send({ message: "approvalStatus must be pending, approved or rejected" });
+        }
+        filter.approvalStatus = approvalStatus;
+    }
+
+    const rows = await transactions
+        .find(filter)
+        .sort({ createdAt: -1 })
+        .toArray();
+
+    // Vendor name/email come from the account (the Stripe session may not
+    // carry them) — one extra query, all ids at once.
+    const vendorIds = [...new Set(rows.map((tx) => tx.vendorId).filter(Boolean))];
+    const vendors = vendorIds.length
+        ? await users
+              .find({ _id: { $in: vendorIds.map((id) => new ObjectId(id)) } })
+              .projection({ name: 1, email: 1 })
+              .toArray()
+        : [];
+    const vendorById = new Map(vendors.map((v) => [String(v._id), v]));
+
+    res.status(200).send({
+        message: "Subscription payments fetched successfully",
+        data: rows.map((tx) => {
+            const vendor = tx.vendorId ? vendorById.get(String(tx.vendorId)) : undefined;
+            return {
+                id: String(tx._id),
+                vendorId: tx.vendorId ?? null,
+                vendorName: vendor?.name ?? tx.vendorName ?? null,
+                vendorEmail: vendor?.email ?? tx.customerEmail ?? null,
+            amountTotal: tx.amountTotal ?? null,
+            currency: tx.currency ?? null,
+            paymentStatus: tx.paymentStatus ?? null,
+            approvalStatus: tx.approvalStatus ?? "pending",
+            subscriptionPlan: tx.subscriptionPlan ?? "premium",
+            stripeSessionId: tx.stripeSessionId ?? null,
+            stripeSubscriptionId: tx.stripeSubscriptionId ?? null,
+            createdAt: tx.createdAt ?? null,
+            approvedAt: tx.approvedAt ?? null,
+            rejectedAt: tx.rejectedAt ?? null,
+            refundStatus: tx.refundStatus ?? null,
+            refundId: tx.refundId ?? null,
+            refundAmount: tx.refundAmount ?? null,
+            refundedAt: tx.refundedAt ?? null,
+            subscriptionCancelStatus: tx.subscriptionCancelStatus ?? null,
+            rejectReason: tx.rejectReason ?? null,
+            };
+        }),
+        total: rows.length,
+    });
+}));
+
+// ---------------------------------------------------------------------------
+// SUBSCRIPTION PAYMENTS (admin approval workflow)
+// ---------------------------------------------------------------------------
+// The frontend only ever sends a transaction id. Every fact used to approve,
+// reject or refund is re-read from Stripe or claimed atomically below, so a
+// forged payload can never grant premium, double-decide a payment or
+// double-refund a charge.
+
+/** Loads one payment record; sends 400/404 and returns null when it can't. */
+const loadPaymentRecord = async (req, res) => {
+    const transactionId = asString(req.body?.transactionId);
+    if (!isValidId(transactionId)) {
+        res.status(400).send({ message: "transactionId is required" });
+        return null;
+    }
+    const tx = await transactions.findOne({ _id: new ObjectId(transactionId) });
+    if (!tx) {
+        res.status(404).send({ message: "Payment record not found" });
+        return null;
+    }
+    return tx;
+};
+
+// POST /approveSubscriptionPayment { transactionId } — admin grants premium.
+// The payment is re-read from Stripe first (paid? live subscription? our
+// price?), then pending → approved is claimed atomically so two admins can
+// never both decide, and a rejected record can never flip to approved.
+app.post("/approveSubscriptionPayment", verifyAdmin, handle("Could not approve payment", async (req, res) => {
+    const tx = await loadPaymentRecord(req, res);
+    if (!tx) return;
+    if (tx.approvalStatus === "approved") return res.status(409).send({ message: "This payment is already approved" });
+    if (tx.approvalStatus !== "pending") return res.status(409).send({ message: "Only pending payments can be approved" });
+    if (!stripe) return res.status(500).send({ message: "Stripe is not configured on the server" });
+    if (!tx.stripeSessionId) return res.status(400).send({ message: "This record has no Stripe session to verify" });
+
+    let session;
+    try {
+        session = await stripe.checkout.sessions.retrieve(tx.stripeSessionId, { expand: ["subscription"] });
+    } catch (err) {
+        if (err?.type === "StripeInvalidRequestError" || err?.code === "resource_missing") {
+            return res.status(404).send({ message: "Checkout session no longer exists in Stripe" });
+        }
+        throw err; // → handle() 500
+    }
+    if (session.mode !== "subscription" || session.payment_status !== "paid") {
+        return res.status(409).send({ message: "This checkout session has not been paid" });
+    }
+    const subscription = session.subscription;
+    if (!subscription || typeof subscription === "string" || !subscription.id) {
+        return res.status(400).send({ message: "Checkout session has no subscription" });
+    }
+    if (!PREMIUM_SUBSCRIPTION_STATUSES.includes(subscription.status)) {
+        return res.status(409).send({
+            message: `Subscription is not active (status: ${subscription.status}) — the vendor must check out again`,
+        });
+    }
+    if (premiumPriceId && priceIdOf(subscription) !== premiumPriceId) {
+        return res.status(400).send({ message: "This payment is not for the premium plan" });
+    }
+
+    // Claim the decision first: only one admin decision can ever win.
+    const now = new Date();
+    const claim = await transactions.updateOne(
+        { _id: tx._id, approvalStatus: "pending" },
+        { $set: { approvalStatus: "approved", approvedAt: now, approvedBy: req.user.id, paymentStatus: session.payment_status } }
+    );
+    if (claim.matchedCount === 0) {
+        return res.status(409).send({ message: "This payment has already been decided" });
+    }
+
+    // Grant premium — only ever written by this server, only after approval.
+    const customerId = typeof session.customer === "string" ? session.customer : session.customer?.id ?? null;
+    const periodEnd = periodEndOf(subscription);
+    await users.updateOne({ _id: new ObjectId(tx.vendorId) }, {
+        $set: {
+            subscriptionPlan: "premium",
+            subscriptionApprovalStatus: "approved",
+            subscriptionStatus: subscription.status,
+            stripeCustomerId: customerId,
+            stripeSubscriptionId: subscription.id,
+            subscriptionPriceId: priceIdOf(subscription),
+            subscriptionStartedAt: now,
+            ...(periodEnd ? { subscriptionExpiresAt: new Date(periodEnd * 1000) } : {}),
+            updatedAt: now,
+        },
+    });
+
+    res.status(200).send({
+        success: true,
+        message: "Payment approved — premium activated for the vendor.",
+        data: { id: String(tx._id), approvalStatus: "approved", approvedAt: now },
+    });
+}));
+
+// POST /rejectSubscriptionPayment { transactionId, reason? } — admin rejects a
+// pending payment: claims the decision, cancels the Stripe subscription (no
+// more recurring charges), then revokes premium immediately. The claim runs
+// BEFORE the cancellation so the decision can never be applied twice, and an
+// approval racing this call re-reads Stripe and fails on the canceled sub.
+app.post("/rejectSubscriptionPayment", verifyAdmin, handle("Could not reject payment", async (req, res) => {
+    const tx = await loadPaymentRecord(req, res);
+    if (!tx) return;
+    if (tx.approvalStatus === "rejected") return res.status(409).send({ message: "This payment is already rejected" });
+    if (tx.approvalStatus !== "pending") return res.status(409).send({ message: "Only pending payments can be rejected" });
+
+    const now = new Date();
+    const reason = asString(req.body?.reason);
+
+    // 1. Claim pending → rejected (atomic: exactly one admin decision wins).
+    const claim = await transactions.updateOne(
+        { _id: tx._id, approvalStatus: "pending" },
+        { $set: { approvalStatus: "rejected", rejectedAt: now, rejectedBy: req.user.id, ...(reason ? { rejectReason: reason } : {}) } }
+    );
+    if (claim.matchedCount === 0) {
+        return res.status(409).send({ message: "This payment has already been decided" });
+    }
+
+    // 2. Cancel the Stripe subscription so billing stops. Idempotent: an
+    //    already-canceled subscription counts as success (never double-cancel).
+    let cancelStatus = "no_subscription";
+    let canceledAt = null;
+    if (tx.stripeSubscriptionId) {
+        if (!stripe) {
+            await transactions.updateOne({ _id: tx._id }, { $set: { subscriptionCancelStatus: "failed" } });
+            return res.status(500).send({
+                message: "Payment was rejected, but Stripe is not configured — cancel the subscription in the Stripe dashboard.",
+            });
+        }
+        try {
+            await stripe.subscriptions.cancel(tx.stripeSubscriptionId);
+            cancelStatus = "canceled";
+            canceledAt = new Date();
+        } catch (err) {
+            if (err?.code === "resource_missing" || err?.statusCode === 404) {
+                cancelStatus = "already_canceled";
+                canceledAt = now;
+            } else {
+                console.error(`Could not cancel subscription ${tx.stripeSubscriptionId}:`, err.message);
+                await transactions.updateOne({ _id: tx._id }, { $set: { subscriptionCancelStatus: "failed" } });
+                return res.status(502).send({
+                    message: `Payment was rejected, but cancelling the Stripe subscription failed (${err.message}). Cancel it in the Stripe dashboard to stop recurring charges.`,
+                });
+            }
+        }
+    }
+    await transactions.updateOne(
+        { _id: tx._id },
+        { $set: { subscriptionCancelStatus: cancelStatus, ...(canceledAt ? { subscriptionCanceledAt: canceledAt } : {}) } }
+    );
+
+    // 3. Revoke premium immediately (plan back to free → isPremium() is false).
+    await users.updateOne({ _id: new ObjectId(tx.vendorId) }, {
+        $set: {
+            subscriptionPlan: "free",
+            subscriptionApprovalStatus: "rejected",
+            subscriptionStatus: "canceled", // dashboard maps this to "Cancelled"
+            subscriptionExpiresAt: now,
+            updatedAt: now,
+        },
+    });
+
+    res.status(200).send({
+        success: true,
+        message: cancelStatus === "no_subscription"
+            ? "Payment rejected and premium revoked."
+            : "Payment rejected — the Stripe subscription was cancelled and premium revoked.",
+        data: { id: String(tx._id), approvalStatus: "rejected", subscriptionCancelStatus: cancelStatus },
+    });
+}));
+
+// POST /refundSubscriptionPayment { transactionId } — admin issues a FULL
+// refund through Stripe. Deliberately separate from approval/rejection:
+// refunding never changes the approval decision. Duplicate protection is the
+// atomic refundStatus claim (pending | succeeded block a second attempt;
+// "failed" stays retryable).
+app.post("/refundSubscriptionPayment", verifyAdmin, handle("Could not refund payment", async (req, res) => {
+    const tx = await loadPaymentRecord(req, res);
+    if (!tx) return;
+    if (tx.paymentStatus !== "paid") return res.status(409).send({ message: "Only paid payments can be refunded" });
+    if (tx.refundStatus === "succeeded") return res.status(409).send({ message: "This payment has already been refunded" });
+    if (!stripe) return res.status(500).send({ message: "Stripe is not configured on the server" });
+    if (!tx.stripeSessionId) return res.status(400).send({ message: "This record has no Stripe session to refund" });
+
+    const now = new Date();
+    const claim = await transactions.updateOne(
+        { _id: tx._id, refundStatus: { $nin: ["pending", "succeeded"] } },
+        { $set: { refundStatus: "pending", refundRequestedAt: now, refundRequestedBy: req.user.id } }
+    );
+    if (claim.matchedCount === 0) {
+        return res.status(409).send({ message: "A refund for this payment is already in progress or completed" });
+    }
+
+    try {
+        const session = await stripe.checkout.sessions.retrieve(tx.stripeSessionId);
+        const paymentIntent =
+            typeof session.payment_intent === "string" ? session.payment_intent : session.payment_intent?.id ?? null;
+        if (!paymentIntent) {
+            await transactions.updateOne(
+                { _id: tx._id, refundStatus: "pending" },
+                { $set: { refundStatus: "failed", refundError: "Checkout session has no payment intent" } }
+            );
+            return res.status(409).send({ message: "This checkout session has no payment to refund" });
+        }
+        // Full refund: omitting `amount` refunds the entire charge.
+        const refund = await stripe.refunds.create({ payment_intent: paymentIntent });
+        await transactions.updateOne(
+            { _id: tx._id, refundStatus: "pending" },
+            {
+                $set: {
+                    refundStatus: refund.status, // succeeded | pending | failed
+                    refundId: refund.id,
+                    refundAmount: refund.amount,
+                    refundedAt: new Date(),
+                    refundedBy: req.user.id,
+                },
+            }
+        );
+        res.status(200).send({
+            success: true,
+            message: refund.status === "succeeded" ? "Full refund issued via Stripe." : `Refund created (status: ${refund.status}).`,
+            data: { id: String(tx._id), refundStatus: refund.status, refundId: refund.id },
+        });
+    } catch (err) {
+        console.error("Refund failed:", err);
+        await transactions.updateOne(
+            { _id: tx._id, refundStatus: "pending" },
+            { $set: { refundStatus: "failed", refundError: String(err?.message ?? err).slice(0, 300) } }
+        );
+        res.status(502).send({
+            message: `Refund failed: ${err?.message ?? "unknown error"}. Nothing was refunded — you can try again.`,
+        });
+    }
 }));
 
 // ---------------------------------------------------------------------------
